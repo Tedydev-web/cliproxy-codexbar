@@ -12,7 +12,7 @@ import urllib.error
 import base64
 
 from core import mgmt
-from core.config import get_agy_auth_file, AGY_CACHE_SEC, AGY_USER_AGENT, AGY_HUB_USER_AGENT
+from core.config import AUTH_DIR, CLIPROXY_HOME, get_agy_auth_file, AGY_CACHE_SEC, AGY_USER_AGENT, AGY_HUB_USER_AGENT
 from core.utils import fmt_relative_reset_from_iso, fmt_local_datetime, parse_iso_datetime
 
 WEEKLY_HORIZON_HOURS = 36
@@ -60,6 +60,42 @@ class AntigravityProvider:
     def __init__(self):
         self._cache_data = None
         self._last_probe_time = 0
+
+    def invalidate_cache(self):
+        self._cache_data = None
+        self._last_probe_time = 0
+
+    def list_accounts(self):
+        out = []
+        seen = set()
+        paused_dir = os.path.join(CLIPROXY_HOME, "auth-paused")
+        for directory, is_paused in ((AUTH_DIR, False), (paused_dir, True)):
+            if not os.path.isdir(directory):
+                continue
+            for fn in sorted(os.listdir(directory)):
+                if not (fn.startswith("antigravity-") and fn.endswith(".json")):
+                    continue
+                path = os.path.join(directory, fn)
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        d = json.load(f)
+                except (OSError, ValueError):
+                    d = {}
+                email = d.get("email") or fn[len("antigravity-"):-5]
+                key = email.lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                hints = d.get("antigravity_capability_hints", {}) if isinstance(d, dict) else {}
+                out.append({
+                    "email": email,
+                    "file": fn,
+                    "project_id": (d.get("project_id") or hints.get("project_id") or "") if isinstance(d, dict) else "",
+                    "disabled": bool(d.get("disabled")) if isinstance(d, dict) else False,
+                    "is_paused": is_paused,
+                    "expired": str(d.get("expired") or "") if isinstance(d, dict) else "",
+                })
+        return out
 
     def ensure_fresh_token(self, auth_file, auth_data):
         """Check if Google OAuth token is near expiration (<15m) and auto-refresh via CLIProxy."""
@@ -250,7 +286,8 @@ class AntigravityProvider:
                     "claude_remaining": claude_wk_rem,
                     "claude_reset": claude_wk_rel
                 },
-                "models": models_list
+                "models": models_list,
+                "accounts": self.list_accounts(),
             }
 
             self._cache_data = result

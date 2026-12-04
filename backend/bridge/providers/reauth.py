@@ -1,17 +1,41 @@
 import json
 import os
+import re
+import shutil
 import threading
 import time
+import urllib.error
 import urllib.parse
-from datetime import datetime, timezone
+import urllib.request
+from datetime import datetime, timedelta, timezone
 
 from core import mgmt
 from core.config import ACCOUNTS_FILE, AUTH_DIR, CLIPROXY_HOME
 
 AUTH_PAUSED_DIR = os.path.join(CLIPROXY_HOME, "auth-paused")
+BACKUPS_DIR = os.path.join(CLIPROXY_HOME, "backups")
 OAUTH_PROXY_URL = os.environ.get("CLIPROXY_OAUTH_PROXY_URL", "").strip()
 STATE_TTL_SEC = 600
 COMPLETE_WAIT_SEC = 12
+
+PROVIDER_CONFIG = {
+    "claude": {
+        "prefix": "claude-",
+        "auth_path_v0": "/anthropic-auth-url",
+        "callback_provider": "anthropic",
+        "callback_paths": ("/callback",),
+        "redirect_port": 54545,
+        "accounts_key": "claude",
+    },
+    "antigravity": {
+        "prefix": "antigravity-",
+        "auth_path_v0": "/antigravity-auth-url",
+        "callback_provider": "antigravity",
+        "callback_paths": ("/oauth-callback", "/callback"),
+        "redirect_port": 51121,
+        "accounts_key": "agy",
+    },
+}
 
 _lock = threading.Lock()
 _pending = {}
@@ -24,19 +48,32 @@ class ReauthError(Exception):
         self.message = message
 
 
-def _claude_files():
+def normalize_provider(provider):
+    p = str(provider or "claude").strip().lower()
+    if p in ("claude", "anthropic"):
+        return "claude"
+    if p in ("antigravity", "agy", "gemini"):
+        return "antigravity"
+    raise ReauthError(400, f"Provider không hỗ trợ: {provider}")
+
+
+def _provider_files(prefix):
     try:
         names = os.listdir(AUTH_DIR)
     except OSError:
         return {}
     out = {}
     for name in names:
-        if name.startswith("claude-") and name.endswith(".json"):
+        if name.startswith(prefix) and name.endswith(".json"):
             try:
                 out[name] = os.stat(os.path.join(AUTH_DIR, name)).st_mtime_ns
             except OSError:
                 continue
     return out
+
+
+def _claude_files():
+    return _provider_files("claude-")
 
 
 def _read_json(path):
@@ -46,6 +83,17 @@ def _read_json(path):
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def _write_json_atomic(path, data, mode=0o600):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 
 def _mgmt_call(path, method="GET", body=None, timeout=15, v8=False):
@@ -63,26 +111,46 @@ def _prune(now):
         del _pending[state]
 
 
-def start(email=None):
-    if OAUTH_PROXY_URL:
+def start(email=None, provider="claude"):
+    prov = normalize_provider(provider)
+    cfg = PROVIDER_CONFIG[prov]
+    if prov == "claude" and OAUTH_PROXY_URL:
         res = _mgmt_call("/oauth/auth-url", "POST", {"provider": "claude", "proxy_url": OAUTH_PROXY_URL}, v8=True)
     else:
-        res = _mgmt_call("/anthropic-auth-url")
+        res = _mgmt_call(cfg["auth_path_v0"])
     state, url = res.get("state"), res.get("url")
     if not state or not url:
         raise ReauthError(502, "CLIProxy không trả về phiên OAuth")
     now = time.time()
     with _lock:
         _prune(now)
-        _pending[state] = {"email": email, "started": now, "before": _claude_files(), "result": None}
-    return {"ok": True, "state": state, "url": url, "email": email, "expiresInSec": STATE_TTL_SEC}
+        _pending[state] = {
+            "provider": prov,
+            "email": (email or "").strip() or None,
+            "started": now,
+            "before": _provider_files(cfg["prefix"]),
+            "result": None,
+        }
+    return {
+        "ok": True,
+        "provider": prov,
+        "state": state,
+        "url": url,
+        "email": (email or "").strip() or None,
+        "redirectPort": cfg["redirect_port"],
+        "callbackPath": cfg["callback_paths"][0],
+        "expiresInSec": STATE_TTL_SEC,
+    }
 
 
-def callback_state(redirect_url):
+def callback_state(redirect_url, provider="claude"):
+    prov = normalize_provider(provider)
+    cfg = PROVIDER_CONFIG[prov]
     parts = urllib.parse.urlsplit((redirect_url or "").strip())
     query = urllib.parse.parse_qs(parts.query)
-    if parts.path != "/callback" or not query.get("code") or not query.get("state"):
-        raise ReauthError(400, "redirect_url phải có dạng http://localhost:54545/callback?code=...&state=...")
+    if parts.path not in cfg["callback_paths"] or not query.get("code") or not query.get("state"):
+        sample = f"http://localhost:{cfg['redirect_port']}{cfg['callback_paths'][0]}?code=...&state=..."
+        raise ReauthError(400, f"redirect_url phải có dạng {sample}")
     return query["state"][0]
 
 
@@ -92,9 +160,11 @@ def complete(state, redirect_url):
         job = _pending.get(state)
     if not job:
         raise ReauthError(404, "Phiên đăng nhập không tồn tại hoặc đã hết hạn")
-    if callback_state(redirect_url) != state:
+    prov = job.get("provider", "claude")
+    cfg = PROVIDER_CONFIG[prov]
+    if callback_state(redirect_url, prov) != state:
         raise ReauthError(400, "state trong redirect_url không khớp phiên")
-    _mgmt_call("/oauth-callback", "POST", {"provider": "anthropic", "redirect_url": redirect_url.strip()})
+    _mgmt_call("/oauth-callback", "POST", {"provider": cfg["callback_provider"], "redirect_url": redirect_url.strip()})
     return status(state, wait=COMPLETE_WAIT_SEC)
 
 
@@ -125,14 +195,18 @@ def status(state, wait=0):
 
 
 def _locate_new_token(job):
+    prov = job.get("provider", "claude")
+    prefix = PROVIDER_CONFIG[prov]["prefix"]
     before = job["before"]
-    after = _claude_files()
+    after = _provider_files(prefix)
     changed = [n for n, m in after.items() if before.get(n) != m]
     fresh = [n for n in changed if n not in before]
     candidates = fresh
     if not candidates and job["email"]:
         want = job["email"].lower()
         candidates = [n for n in changed if str(_read_json(os.path.join(AUTH_DIR, n)).get("email", "")).lower() == want]
+    if not candidates and len(changed) == 1:
+        candidates = changed
     candidates = [n for n in candidates if _read_json(os.path.join(AUTH_DIR, n)).get("refresh_token")]
     if len(candidates) != 1:
         raise ReauthError(500, "Không xác định được file token mới sau khi đăng nhập")
@@ -140,33 +214,34 @@ def _locate_new_token(job):
 
 
 def _write_accounts(data):
-    tmp = ACCOUNTS_FILE + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, ACCOUNTS_FILE)
+    _write_json_atomic(ACCOUNTS_FILE, data, mode=0o600)
+
+
+def _email_from_filename(filename, prefix):
+    stem = filename[len(prefix):-5] if filename.startswith(prefix) and filename.endswith(".json") else ""
+    return stem if "@" in stem else ""
 
 
 def _finalize(job):
     try:
+        prov = job.get("provider", "claude")
+        cfg = PROVIDER_CONFIG[prov]
         name = _locate_new_token(job)
         data = _read_json(os.path.join(AUTH_DIR, name))
-        email = data.get("email")
+        email = data.get("email") or _email_from_filename(name, cfg["prefix"])
         if not email:
             raise ReauthError(500, "File token mới không có email")
         accounts_doc = _read_json(ACCOUNTS_FILE)
-        claude = accounts_doc.setdefault("providers", {}).setdefault("claude", {})
-        accounts = claude.setdefault("accounts", {})
+        prov_doc = accounts_doc.setdefault("providers", {}).setdefault(cfg["accounts_key"], {})
+        accounts = prov_doc.setdefault("accounts", {})
         info = accounts.get(email)
         target = name
         if info:
             token_file = info.get("tokenFile")
             primary = _read_json(os.path.join(AUTH_DIR, token_file)) if token_file else {}
-            if token_file and not primary.get("refresh_token"):
+            if prov == "claude" and token_file and not primary.get("refresh_token"):
                 siblings = [
-                    n for n in sorted(_claude_files())
+                    n for n in sorted(_provider_files(cfg["prefix"]))
                     if n != name and n != token_file
                     and str(_read_json(os.path.join(AUTH_DIR, n)).get("email", "")).lower() == email.lower()
                     and _read_json(os.path.join(AUTH_DIR, n)).get("refresh_token")
@@ -189,7 +264,7 @@ def _finalize(job):
                 "authorizedAt": stamp,
                 "status": "active",
             }
-        ordered = claude.setdefault("drainOrder", {}).setdefault("orderedIds", [])
+        ordered = prov_doc.setdefault("drainOrder", {}).setdefault("orderedIds", [])
         if email not in ordered:
             ordered.append(email)
         _write_accounts(accounts_doc)
@@ -202,6 +277,7 @@ def _finalize(job):
         wanted = (job["email"] or "").lower()
         return {
             "ok": True,
+            "provider": prov,
             "email": email,
             "tokenFile": target,
             "status": "active",
@@ -212,3 +288,129 @@ def _finalize(job):
         return {"ok": False, "error": e.message}
     except OSError as e:
         return {"ok": False, "error": f"Không ghi được credential: {e}"}
+
+
+def _probe_claude_token(token):
+    body = json.dumps({
+        "model": "claude-haiku-4-5-20251001",
+        "max_tokens": 1,
+        "messages": [{"role": "user", "content": "hi"}],
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.anthropic.com/v1/messages",
+        data=body,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "anthropic-version": "2023-06-01",
+            "anthropic-beta": "oauth-2025-04-20",
+            "User-Agent": "claude-cli/2.1.296 (external, cli)",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            return "ok", resp.status
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise ReauthError(400, "Anthropic từ chối token (401 — token không hợp lệ hoặc đã bị thu hồi). Chưa lưu.")
+        if e.code == 429:
+            return "rate_limited", 429
+        if e.code == 403:
+            raise ReauthError(400, "Anthropic từ chối quyền của token (403). Chưa lưu.")
+        return f"http_{e.code}", e.code
+    except OSError:
+        return "unverified", 0
+
+
+def _sanitize_slug(email):
+    local = email.split("@", 1)[0]
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", local).strip("-.")
+    return slug or "account"
+
+
+def _find_setup_token_file(email):
+    want = email.lower()
+    files = sorted(_provider_files("claude-"))
+    for name in files:
+        data = _read_json(os.path.join(AUTH_DIR, name))
+        if str(data.get("email", "")).lower() == want and ("setup-token" in name or not data.get("refresh_token")):
+            return name, data, False
+    return f"claude-{_sanitize_slug(email)}-setup-token.json", {}, True
+
+
+def update_setup_token(email, token, probe=True):
+    email = str(email or "").strip()
+    token = str(token or "").strip()
+    if not email or "@" not in email or "/" in email or ".." in email:
+        raise ReauthError(400, "Email không hợp lệ")
+    if not token.startswith("sk-ant-oat01-") or len(token) < 40:
+        raise ReauthError(400, "Setup-token phải bắt đầu bằng sk-ant-oat01- (lấy từ lệnh claude setup-token)")
+
+    probe_status = "skipped"
+    if probe:
+        probe_status, _ = _probe_claude_token(token)
+
+    filename, existing, is_new_file = _find_setup_token_file(email)
+    target_path = os.path.join(AUTH_DIR, filename)
+    if os.path.exists(target_path):
+        try:
+            os.makedirs(BACKUPS_DIR, exist_ok=True)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+            shutil.copy2(target_path, os.path.join(BACKUPS_DIR, f"{filename}.{stamp}.bak"))
+        except OSError:
+            pass
+
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat()
+    exp_iso = (now_dt + timedelta(days=365)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    doc = dict(existing)
+    doc.update({
+        "type": "claude",
+        "email": email,
+        "access_token": token,
+        "disabled": False,
+        "last_refresh": now_iso,
+        "expired": exp_iso,
+    })
+    doc.setdefault("refresh_token", "")
+    _write_json_atomic(target_path, doc, mode=0o600)
+
+    try:
+        os.remove(os.path.join(AUTH_PAUSED_DIR, filename))
+    except OSError:
+        pass
+
+    accounts_doc = _read_json(ACCOUNTS_FILE)
+    claude = accounts_doc.setdefault("providers", {}).setdefault("claude", {})
+    accounts = claude.setdefault("accounts", {})
+    info = accounts.get(email)
+    new_account = info is None
+    if info:
+        info["status"] = "active"
+        info["authorizedAt"] = now_iso
+        info.setdefault("tokenFile", filename)
+    else:
+        accounts[email] = {
+            "email": email,
+            "nickname": email.split("@")[0],
+            "tokenFile": filename,
+            "createdAt": now_iso,
+            "authorizedAt": now_iso,
+            "status": "active",
+        }
+    ordered = claude.setdefault("drainOrder", {}).setdefault("orderedIds", [])
+    if email not in ordered:
+        ordered.append(email)
+    _write_accounts(accounts_doc)
+
+    return {
+        "ok": True,
+        "provider": "claude",
+        "email": email,
+        "tokenFile": filename,
+        "expired": exp_iso,
+        "probeStatus": probe_status,
+        "newAccount": new_account,
+        "newFile": is_new_file,
+    }

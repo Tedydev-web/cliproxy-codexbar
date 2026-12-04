@@ -107,7 +107,13 @@ class BridgeApiHandler(BaseHTTPRequestHandler):
 
     def reauth_respond(self, action, *args):
         try:
-            self.send_json(200, action(*args))
+            res = action(*args)
+            if isinstance(res, dict) and res.get("ok"):
+                if self.agy_provider and hasattr(self.agy_provider, "invalidate_cache"):
+                    self.agy_provider.invalidate_cache()
+                if self.claude_provider and hasattr(self.claude_provider, "_cache_ts"):
+                    self.claude_provider._cache_ts = 0
+            self.send_json(200, res)
         except reauth.ReauthError as e:
             self.send_json(e.status, {"ok": False, "error": e.message})
 
@@ -340,10 +346,18 @@ class BridgeApiHandler(BaseHTTPRequestHandler):
             self.send_json(status, result)
 
         elif self.path.startswith("/v1/reauth-account"):
-            self.reauth_respond(reauth.start, req_data.get("email"))
+            self.reauth_respond(reauth.start, req_data.get("email"), req_data.get("provider", "claude"))
 
         elif self.path.startswith("/v1/reauth-complete"):
             self.reauth_respond(reauth.complete, req_data.get("state"), req_data.get("redirect_url"))
+
+        elif self.path.startswith("/v1/claude-setup-token"):
+            self.reauth_respond(
+                reauth.update_setup_token,
+                req_data.get("email"),
+                req_data.get("token"),
+                bool(req_data.get("probe", True)),
+            )
 
         else:
             self.send_json(404, {"error": "Endpoint not found"})

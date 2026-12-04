@@ -287,6 +287,15 @@ struct ConsoleKeyItem: Identifiable {
     var displayName: String { org.isEmpty ? id : org }
 }
 
+struct AgyAccountItem: Identifiable {
+    var id: String { email }
+    let email: String
+    let file: String
+    let projectId: String
+    let disabled: Bool
+    let isPaused: Bool
+}
+
 struct RouteRow: Identifiable {
     let id: String
     let subDetails: String
@@ -316,6 +325,8 @@ struct CompactAccountRowView: View {
     var onMoveDown: (() -> Void)? = nil
     let onSwitch: () -> Void
     var onToggleEnabled: (() -> Void)? = nil
+    var onUpdateSetupToken: (() -> Void)? = nil
+    var onReauthOAuth: (() -> Void)? = nil
     var unavailableLabel: String = "Hết hạn"
     var statusText: String? = nil
     var title: String? = nil
@@ -353,6 +364,15 @@ struct CompactAccountRowView: View {
             if !self.isDisabled {
                 Button("Đặt làm #1", action: onSwitch)
             }
+            if let onUpdateSetupToken = onUpdateSetupToken {
+                Divider()
+                Button("Cập nhật setup-token…", action: onUpdateSetupToken)
+            }
+            if let onReauthOAuth = onReauthOAuth {
+                if onUpdateSetupToken == nil { Divider() }
+                Button("Đăng nhập lại OAuth…", action: onReauthOAuth)
+            }
+            Divider()
             Button("Copy email") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(self.email, forType: .string)
@@ -779,9 +799,12 @@ struct ClaudeFullCardView: View {
                         .fontWeight(.semibold)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Text("▲▼ đổi mức ưu tiên")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
+                    Button(action: { AppDelegate.shared?.openAccountAuth(provider: .claude) }) {
+                        Label("Thêm / Token", systemImage: "plus.circle")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color(red: 218/255, green: 119/255, blue: 86/255))
                 }
                 
                 let rows = self.state.routeRows
@@ -800,6 +823,8 @@ struct ClaudeFullCardView: View {
                         onMoveDown: { self.state.moveRoute(fromIndex: index, toIndex: index + 1) },
                         onSwitch: { AppDelegate.shared?.confirmSwitch(to: row.id) },
                         onToggleEnabled: row.isPaused ? nil : { AppDelegate.shared?.confirmToggleEnabled(email: row.id, enable: row.isDisabled) },
+                        onUpdateSetupToken: row.isConsole ? nil : { AppDelegate.shared?.openAccountAuth(provider: .claude, email: row.id, initialTab: .setupToken) },
+                        onReauthOAuth: row.isConsole ? nil : { AppDelegate.shared?.openAccountAuth(provider: .claude, email: row.id, initialTab: .oauth) },
                         unavailableLabel: row.unavailableLabel,
                         statusText: row.statusText,
                         title: row.title,
@@ -986,26 +1011,44 @@ struct AntigravityFullCardView: View {
             
             Divider()
             
-            // 3. Connected Account
+            // 3. Connected Accounts (Multi-account + Add / Re-OAuth)
             VStack(alignment: .leading, spacing: 6) {
-                Text("Tài khoản kết nối")
-                    .font(.caption)
-                    .fontWeight(.semibold)
-                    .foregroundStyle(.secondary)
-                
-                CompactAccountRowView(
-                    email: self.state.agyEmail,
-                    index: 0,
-                    totalCount: 1,
-                    subDetails: "Google CloudCode · Project: \(self.state.agyProject)",
-                    isAvailable: true,
-                    isCurrent: true,
-                    isProbeError: false,
-                    onMoveUp: nil,
-                    onMoveDown: nil,
-                    onSwitch: {},
-                    statusText: "Hoạt động"
-                )
+                HStack {
+                    Text("Tài khoản kết nối")
+                        .font(.caption)
+                        .fontWeight(.semibold)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button(action: { AppDelegate.shared?.openAccountAuth(provider: .antigravity) }) {
+                        Label("Thêm tài khoản", systemImage: "plus.circle")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color(red: 0/255, green: 195/255, blue: 137/255))
+                }
+
+                let agyList: [AgyAccountItem] = self.state.agyAccounts.isEmpty
+                    ? [AgyAccountItem(email: self.state.agyEmail, file: "", projectId: self.state.agyProject, disabled: false, isPaused: false)]
+                    : self.state.agyAccounts
+
+                ForEach(Array(agyList.enumerated()), id: \.element.id) { idx, acc in
+                    CompactAccountRowView(
+                        email: acc.email,
+                        index: idx,
+                        totalCount: agyList.count,
+                        subDetails: acc.isPaused ? "Đã cách ly · bấm chuột phải để đăng nhập lại" : "Google CloudCode · Project: \(acc.projectId.isEmpty ? self.state.agyProject : acc.projectId)",
+                        isAvailable: !acc.isPaused && !acc.disabled,
+                        isCurrent: acc.email.lowercased() == self.state.agyEmail.lowercased(),
+                        isProbeError: false,
+                        isDisabled: acc.disabled,
+                        onMoveUp: nil,
+                        onMoveDown: nil,
+                        onSwitch: { AppDelegate.shared?.openAccountAuth(provider: .antigravity, email: acc.email, initialTab: .oauth) },
+                        onReauthOAuth: { AppDelegate.shared?.openAccountAuth(provider: .antigravity, email: acc.email, initialTab: .oauth) },
+                        unavailableLabel: acc.isPaused ? "Cách ly" : "Đang tắt",
+                        statusText: acc.isPaused ? nil : "Hoạt động"
+                    )
+                }
             }
             
         }
@@ -1293,6 +1336,7 @@ class QuotaState: ObservableObject {
     @Published var agyEmail = "hieudat2310.bh@gmail.com"
     @Published var agyProject = "hazel-dock"
     @Published var agyTier = "Pro"
+    @Published var agyAccounts: [AgyAccountItem] = []
     @Published var geminiUsed = 48
     @Published var geminiReset = "3h 14m"
     @Published var agyClaudeUsed = 57
@@ -1605,6 +1649,18 @@ class QuotaState: ObservableObject {
                     self.agyEmail = json["email"] as? String ?? self.agyEmail
                     self.agyProject = json["project_id"] as? String ?? self.agyProject
                     self.agyTier = json["tier"] as? String ?? "Pro"
+                    if let accArr = json["accounts"] as? [[String: Any]] {
+                        self.agyAccounts = accArr.compactMap { a in
+                            guard let em = a["email"] as? String, !em.isEmpty else { return nil }
+                            return AgyAccountItem(
+                                email: em,
+                                file: a["file"] as? String ?? "",
+                                projectId: a["project_id"] as? String ?? "",
+                                disabled: a["disabled"] as? Bool ?? false,
+                                isPaused: a["is_paused"] as? Bool ?? false
+                            )
+                        }
+                    }
                     
                     if let gem = json["gemini"] as? [String: Any] {
                         self.agyGemini5hRemaining = gem["five_hour_remaining"] as? Int ?? self.agyGemini5hRemaining
@@ -2187,6 +2243,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var telemetryTimer: Timer?
     var settingsWindow: NSWindow?
     var gatewayWindow: NSWindow?
+    var accountAuthWindow: NSWindow?
     var opsWindow: NSWindow?
     lazy var opsModel = OpsModel(state: state)
     
@@ -2279,6 +2336,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         agyMenu.addItem(agyMenuItem)
         agyMenu.addItem(NSMenuItem.separator())
         
+        let agyAddAccItem = NSMenuItem(title: "Thêm / Đăng nhập lại tài khoản AGY…", action: #selector(self.openAgyAuthClicked), keyEquivalent: "")
+        if let img = NSImage(systemSymbolName: "person.badge.plus", accessibilityDescription: nil) {
+            agyAddAccItem.image = img
+        }
+        agyMenu.addItem(agyAddAccItem)
+
         let agyRefreshItem = NSMenuItem(title: "Làm mới", action: #selector(self.refreshClicked), keyEquivalent: "r")
         if let img = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil) {
             agyRefreshItem.image = img
@@ -2323,6 +2386,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         claudeMenu.addItem(claudeMenuItem)
         claudeMenu.addItem(NSMenuItem.separator())
         
+        let claudeAddAccItem = NSMenuItem(title: "Thêm / Cập nhật tài khoản Claude…", action: #selector(self.openClaudeAuthClicked), keyEquivalent: "")
+        if let img = NSImage(systemSymbolName: "person.badge.key", accessibilityDescription: nil) {
+            claudeAddAccItem.image = img
+        }
+        claudeMenu.addItem(claudeAddAccItem)
+
         let refreshItem = NSMenuItem(title: "Làm mới", action: #selector(self.refreshClicked), keyEquivalent: "r")
         if let img = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil) {
             refreshItem.image = img
@@ -2455,6 +2524,42 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     
     @objc func refreshClicked() { state.fetchData() }
+
+    @objc func openClaudeAuthClicked() {
+        openAccountAuth(provider: .claude)
+    }
+
+    @objc func openAgyAuthClicked() {
+        openAccountAuth(provider: .antigravity)
+    }
+
+    func openAccountAuth(provider: AccountAuthProvider, email: String? = nil, initialTab: AccountAuthTab? = nil) {
+        claudeItem?.menu?.cancelTracking()
+        agyItem?.menu?.cancelTracking()
+        if let old = accountAuthWindow {
+            old.close()
+            accountAuthWindow = nil
+        }
+        let vm = AccountAuthViewModel(state: state, provider: provider, email: email, initialTab: initialTab)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 470, height: 350),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        let hosting = NSHostingView(rootView: AccountAuthView(vm: vm, onClose: { [weak window] in
+            window?.close()
+        }))
+        window.contentView = hosting
+        window.title = (email == nil || email!.isEmpty)
+            ? "Thêm tài khoản \(provider.displayName)"
+            : "Cập nhật \(provider.displayName) · \(email!)"
+        window.isReleasedWhenClosed = false
+        window.center()
+        self.accountAuthWindow = window
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
     
     @objc func settingsClicked() {
         openSettingsWindow()
