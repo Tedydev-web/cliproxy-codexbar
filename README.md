@@ -58,6 +58,8 @@
   - **OAuth (`/login`)**: CLIProxy tự refresh mỗi 4h, nhưng refresh token chỉ sống khoảng 28–29 ngày kể từ lần đăng nhập gốc (quan sát thực tế, xoay vòng không kéo dài được). Token Keeper tính mốc 28 ngày và cảnh báo khi còn ≤ 3 ngày; hết hạn thì tự cách ly vào `~/.cliproxy/auth-paused`.
   - **Setup-token (`claude setup-token`)**: access token sống 1 năm, không có refresh token. Đặt token vào `access_token` của auth file, để trống `refresh_token`/`id_token`, đặt `expired` = ngày tạo + 365 ngày. Token Keeper cảnh báo khi còn ≤ 30 ngày.
   - Setup-token không có quyền đọc usage API, nên bridge lấy % quota cho các tài khoản này theo thứ tự: (1) tín hiệu passive từ request đi qua proxy nếu còn mới (< 30 phút); (2) một OAuth "usage reader" cùng email nằm trong `~/.cliproxy/auth` (có `refresh_token`, không nằm trong `accounts.json`, priority 1), được CLIProxy/Keeper refresh như OAuth thường; (3) khi reader chết, bridge gửi request Haiku 1 token bằng chính setup-token và đọc header `anthropic-ratelimit-unified-*`, tối đa 5 phút/lần.
+- **Chế độ Antigravity thụ động (ACP-safe)**:
+  - Mặc định bridge **không** gọi trực tiếp các endpoint nội bộ `cloudcode-pa.googleapis.com/v1internal:*` bằng OAuth token để tránh nguy cơ Google gắn cờ tài khoản; thay vào đó bridge đọc trạng thái credential, cooldown và `model_quotas` thụ động từ `/v8/management/credentials` (chỉ bật lại probe trực tiếp khi đặt `CLIPROXY_AGY_DIRECT_PROBE=1`).
 
 ### 3. Trải nghiệm Native macOS Menu Bar
 - **Giao diện chuẩn Apple**:

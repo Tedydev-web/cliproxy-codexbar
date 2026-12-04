@@ -48,6 +48,16 @@ def _read_json(path):
         return {}
 
 
+def _mgmt_request(kind, method="GET", body=None, timeout=15, query=""):
+    try:
+        return mgmt.request(kind, method, body, timeout, query=query)
+    except mgmt.MgmtError as e:
+        status = e.status if 400 <= e.status < 500 else 502
+        raise ReauthError(status, f"CLIProxy từ chối yêu cầu ({e.status}): {e.body[:160]}")
+    except OSError as e:
+        raise ReauthError(502, f"Không gọi được CLIProxy: {e}")
+
+
 def _mgmt_call(path, method="GET", body=None, timeout=15, v8=False):
     try:
         return (mgmt.call_v8 if v8 else mgmt.call_v0)(path, method, body, timeout)
@@ -64,10 +74,18 @@ def _prune(now):
 
 
 def start(email=None):
+    payload = {"provider": "claude"}
     if OAUTH_PROXY_URL:
-        res = _mgmt_call("/oauth/auth-url", "POST", {"provider": "claude", "proxy_url": OAUTH_PROXY_URL}, v8=True)
-    else:
+        payload["proxy_url"] = OAUTH_PROXY_URL
+    try:
+        res = mgmt.call_v8("/oauth/auth-url", "POST", payload, 15)
+    except mgmt.MgmtError as e:
+        if OAUTH_PROXY_URL or e.status != 404 or mgmt._is_json(e.body):
+            status_code = e.status if 400 <= e.status < 500 else 502
+            raise ReauthError(status_code, f"CLIProxy từ chối yêu cầu ({e.status}): {e.body[:160]}")
         res = _mgmt_call("/anthropic-auth-url")
+    except OSError as e:
+        raise ReauthError(502, f"Không gọi được CLIProxy: {e}")
     state, url = res.get("state"), res.get("url")
     if not state or not url:
         raise ReauthError(502, "CLIProxy không trả về phiên OAuth")
@@ -94,7 +112,7 @@ def complete(state, redirect_url):
         raise ReauthError(404, "Phiên đăng nhập không tồn tại hoặc đã hết hạn")
     if callback_state(redirect_url) != state:
         raise ReauthError(400, "state trong redirect_url không khớp phiên")
-    _mgmt_call("/oauth-callback", "POST", {"provider": "anthropic", "redirect_url": redirect_url.strip()})
+    _mgmt_request("oauth_callback", "POST", {"provider": "anthropic", "redirect_url": redirect_url.strip()}, timeout=15)
     return status(state, wait=COMPLETE_WAIT_SEC)
 
 
@@ -108,7 +126,7 @@ def status(state, wait=0):
         with _lock:
             if job["result"]:
                 return job["result"]
-        res = _mgmt_call("/get-auth-status?state=" + urllib.parse.quote(state), timeout=10)
+        res = _mgmt_request("oauth_status", timeout=10, query="state=" + urllib.parse.quote(state))
         state_name = res.get("status")
         if state_name == "ok":
             with _lock:
