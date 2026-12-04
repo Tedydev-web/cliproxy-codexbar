@@ -21,6 +21,7 @@ from providers.gateway import GatewayProvider
 from providers.system import SystemProvider
 from providers.ops import OpsProvider
 from providers.ops_events import OpsEvents
+from providers.notify_state import NotifyStateProvider
 from api.handler import BridgeApiHandler
 
 def main():
@@ -45,6 +46,7 @@ def main():
     ops_prov.events = OpsEvents(ops_prov)
     ops_prov.events.start()
     BridgeApiHandler.ops_provider = ops_prov
+    BridgeApiHandler.notify_provider = NotifyStateProvider()
 
     ThreadingHTTPServer.daemon_threads = True
     server = ThreadingHTTPServer(("0.0.0.0", BRIDGE_PORT), BridgeApiHandler)

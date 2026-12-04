@@ -22,6 +22,7 @@ class BridgeApiHandler(BaseHTTPRequestHandler):
     gateway_provider = None
     system_provider = None
     ops_provider = None
+    notify_provider = None
 
     def is_authorized(self):
         auth = self.headers.get("Authorization", "")
@@ -76,13 +77,16 @@ class BridgeApiHandler(BaseHTTPRequestHandler):
 
     def pool_payload(self, accounts, gw_info):
         keys = self.console_provider.get_keys() if self.console_provider else []
-        return {
+        payload = {
             "accounts": accounts,
             "gateway": gw_info,
             "console": {"keys": keys},
             "backup": self.backup_provider.get_state() if self.backup_provider else None,
             "order": self.routing_order(accounts, keys),
         }
+        if self.notify_provider:
+            payload["notify"] = self.notify_provider.get_summary()
+        return payload
 
     def apply_order(self, order):
         from providers.console_route import is_console_id
@@ -194,6 +198,11 @@ class BridgeApiHandler(BaseHTTPRequestHandler):
                 return
             status, result = self.ops_provider.get_logs(arg("unit"), arg("scope", "system"), lines, arg("cursor"), arg("priority"), arg("q"))
             self.send_json(status, result)
+        elif self.path.startswith("/v1/notify-status"):
+            if not self.notify_provider:
+                self.send_json(503, {"error": "Notify provider unavailable"})
+                return
+            self.send_json(200, self.notify_provider.get_detail())
         elif self.path.startswith("/v1/reauth-status"):
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             self.reauth_respond(reauth.status, (query.get("state") or [""])[0])
@@ -317,6 +326,17 @@ class BridgeApiHandler(BaseHTTPRequestHandler):
                 self.send_json(503, {"error": "Ops provider unavailable"})
                 return
             status, result = self.ops_provider.restart(str(req_data.get("unit", "")), str(req_data.get("scope", "system")))
+            self.send_json(status, result)
+
+        elif self.path.startswith("/v1/notify-silence"):
+            if not self.notify_provider:
+                self.send_json(503, {"error": "Notify provider unavailable"})
+                return
+            status, result = self.notify_provider.set_silence(
+                minutes=req_data.get("minutes"),
+                reason=req_data.get("reason", ""),
+                clear=bool(req_data.get("clear", False)),
+            )
             self.send_json(status, result)
 
         elif self.path.startswith("/v1/reauth-account"):

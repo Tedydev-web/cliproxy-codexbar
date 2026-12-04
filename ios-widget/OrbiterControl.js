@@ -123,39 +123,50 @@ function notificationRules(p) {
   const rules = [];
   const act = activeAccount(p);
   if (act && act.has_5h_limit !== false && act.used_5h >= WARN_PCT) {
-    rules.push([`${act.email}|5h|${act.reset_5h_ts || fiveHourBucket()}`, `Quota 5h của ${shortName(act)} đã ${act.used_5h}%`, act.reset_5h || "Sắp chạm giới hạn 5 giờ"]);
+    const clk = clockAfter(act.reset_5h);
+    const when = act.reset_5h ? `Hồi ${act.reset_5h}${clk ? ` (${clk})` : ""} · chạm để đổi tài khoản` : "Sắp chạm giới hạn 5 giờ · chạm để đổi tài khoản";
+    rules.push([`${act.email}|5h|${act.reset_5h_ts || fiveHourBucket()}`, `5h ${shortName(act)} đã ${act.used_5h}%`, when, false]);
   }
   if (act && act.used_weekly >= WARN_PCT) {
-    rules.push([`${act.email}|wk|${act.reset_weekly_ts || weekBucket()}`, `Quota tuần của ${shortName(act)} đã ${act.used_weekly}%`, act.reset_weekly || "Sắp chạm giới hạn tuần"]);
+    const clk = clockAfter(act.reset_weekly);
+    const when = act.reset_weekly ? `Hồi ${act.reset_weekly}${clk ? ` (${clk})` : ""} · chạm để đổi tài khoản` : "Sắp chạm giới hạn tuần · chạm để đổi tài khoản";
+    rules.push([`${act.email}|wk|${act.reset_weekly_ts || weekBucket()}`, `Tuần ${shortName(act)} đã ${act.used_weekly}%`, when, false]);
   }
   for (const a of p.accounts || []) {
     if (a.is_paused) {
-      rules.push([`${a.email}|paused`, `${shortName(a)} đã bị cách ly`, a.error_hint || "Token hết hạn, cần đăng nhập lại"]);
+      rules.push([`${a.email}|paused`, `${shortName(a)} đã bị cách ly`, a.error_hint || "Token hết hạn, đăng nhập lại khi tiện", true]);
     } else if (a.lifecycle_status === "critical" || a.lifecycle_status === "expired") {
-      rules.push([`${a.email}|life|${a.expiry_30d_str || ""}`, `${shortName(a)}: ${a.lifecycle_label}`, a.expiry_30d_str ? `Hạn: ${a.expiry_30d_str}` : ""]);
+      rules.push([`${a.email}|life|${a.expiry_30d_str || ""}`, `${shortName(a)}: ${a.lifecycle_label}`, a.expiry_30d_str ? `Hạn: ${a.expiry_30d_str}` : "", true]);
     }
   }
   return rules;
 }
 
-async function sendNotification(identifier, title, body) {
+async function sendNotification(identifier, title, body, quiet = false) {
   const n = new Notification();
   n.identifier = identifier;
   n.threadIdentifier = "orbiter";
   n.title = title;
   n.body = body;
+  n.sound = quiet ? null : "default";
   n.openURL = withQuery(orbiter.runURL, "action=control");
   await n.schedule();
 }
 
+function isSilenced(p, now = Date.now()) {
+  const s = p && p.notify && p.notify.silence;
+  return Boolean(s && typeof s.until === "number" && s.until * 1000 > now);
+}
+
 async function notify(p) {
   const now = Date.now();
+  if (isSilenced(p, now)) return [];
   const state = loadState();
   const fired = [];
-  for (const [key, title, body] of notificationRules(p)) {
+  for (const [key, title, body, quiet] of notificationRules(p)) {
     if (state[key]) continue;
     try {
-      await sendNotification(key, title, body);
+      await sendNotification(key, title, body, quiet);
       state[key] = now;
       fired.push(key);
     } catch (e) {
@@ -229,6 +240,58 @@ async function backupActions(b) {
 
 async function setEnabled(a, enabled) {
   return orbiter.api("/v1/set-enabled", { method: "POST", body: { email: a.email, enabled } });
+}
+
+function fmtClockTs(sec) {
+  const d = new Date(sec * 1000);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")} ${String(d.getDate()).padStart(2, "0")}/${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+
+function notifySummaryLine(n) {
+  if (!n) return "Chưa có dữ liệu";
+  if (n.silence && n.silence.until * 1000 > Date.now()) {
+    return `Tạm im tới ${fmtClockTs(n.silence.until)} (${n.silence.reason || "bảo trì"})`;
+  }
+  const open = (n.open_incidents || []).length;
+  const r = n.recent_24h || {};
+  const base = open ? `Đang mở ${open} sự cố (${n.open_incidents.join(", ")})` : "Đang bật · không có sự cố mở";
+  return r.sent || r.silenced ? `${base}\n24h: ${r.sent || 0} tin (${r.loud || 0} có tiếng), ${r.silenced || 0} tạm im` : base;
+}
+
+async function setSilence(body) {
+  return orbiter.api("/v1/notify-silence", { method: "POST", body });
+}
+
+async function notifyActions(n) {
+  const silenced = Boolean(n && n.silence && n.silence.until * 1000 > Date.now());
+  const sheet = new Alert();
+  sheet.title = "Thông báo · Orbiter";
+  sheet.message = notifySummaryLine(n);
+  const actions = [];
+  if (silenced) {
+    actions.push(["Tắt tạm im ngay", async () => { await setSilence({ clear: true }); }]);
+  }
+  actions.push(["Tạm im 30 phút", async () => { await setSilence({ minutes: 30, reason: "bảo trì (iOS)" }); }]);
+  actions.push(["Tạm im 2 giờ", async () => { await setSilence({ minutes: 120, reason: "bảo trì (iOS)" }); }]);
+  actions.push(["Tạm im 8 giờ (qua đêm)", async () => { await setSilence({ minutes: 480, reason: "ngủ / qua đêm (iOS)" }); }]);
+  actions.push(["Xem nhật ký 24h", async () => {
+    const d = await orbiter.api("/v1/notify-status");
+    const lines = (d.recent || []).slice(0, 8).map((x) => {
+      const icon = { critical: "🔴", warning: "🟠", resolved: "🟢", info: "🔵" }[x.severity] || "•";
+      const tag = x.outcome === "silenced" ? " [tạm im]" : x.quiet ? " [im]" : "";
+      return `${icon} ${fmtClockTs(x.ts).slice(0, 5)} ${x.title}${tag}`;
+    });
+    await info("Nhật ký thông báo 24h", lines.length ? lines.join("\n") : "Không có thông báo nào trong 24 giờ qua.");
+  }]);
+  for (const [title] of actions) sheet.addAction(title);
+  sheet.addCancelAction("Đóng");
+  const choice = await sheet.presentSheet();
+  if (choice < 0) return;
+  try {
+    await actions[choice][1]();
+  } catch (e) {
+    await info("Không thực hiện được", e.message || String(e));
+  }
 }
 
 async function accountActions(a, isFirst) {
@@ -342,6 +405,16 @@ async function controlPanel({ preview } = {}) {
       );
     }
 
+    if (p.notify) {
+      const silenced = isSilenced(p);
+      const open = (p.notify.open_incidents || []).length;
+      const mark = silenced ? "◐" : open ? "!" : "●";
+      addTextRow(table, `${mark} Thông báo & Tạm im`, notifySummaryLine(p.notify), async () => {
+        await notifyActions(p.notify);
+        await refresh();
+      });
+    }
+
     addTextRow(table, "Làm mới", null, () => refresh(false));
     if (preview) addTextRow(table, "Xem trước widget", null, async () => preview());
     addTextRow(table, "Gửi thông báo thử", "Lần đầu iOS sẽ hỏi quyền thông báo", async () => {
@@ -383,6 +456,13 @@ function parseCommand(input) {
   return { action: (words.shift() || "status").toLowerCase(), account: words.join(" ") };
 }
 
+function parseMinutes(spec) {
+  const m = String(spec || "30m").trim().toLowerCase().match(/^(\d+)\s*([mhd]?)$/);
+  if (!m) return null;
+  const n = parseInt(m[1], 10);
+  return n * ({ "": 1, m: 1, h: 60, d: 1440 }[m[2]]);
+}
+
 async function shortcut(input) {
   const { action, account } = parseCommand(input);
   const p = await pool();
@@ -390,7 +470,20 @@ async function shortcut(input) {
   if (["status", "trạng", "trạng thái", "quota"].includes(action)) {
     out = summary(p);
   } else if (action === "json") {
-    out = { active: activeAccount(p), accounts: p.accounts };
+    out = { active: activeAccount(p), accounts: p.accounts, notify: p.notify || null };
+  } else if (["alerts", "noti", "thông báo"].includes(action)) {
+    const d = await orbiter.api("/v1/notify-status");
+    out = notifySummaryLine(d);
+  } else if (["silence", "im", "mute"].includes(action)) {
+    const mins = parseMinutes(account || "30m");
+    if (!mins) out = `Thời lượng không hợp lệ "${account}". Ví dụ: silence 30m hoặc silence 2h`;
+    else {
+      const res = await setSilence({ minutes: mins, reason: "bảo trì (Siri/Shortcut)" });
+      out = res && res.silence ? `Đã bật tạm im tới ${fmtClockTs(res.silence.until)}` : "Đã bật tạm im thông báo";
+    }
+  } else if (["unsilence", "boim", "unmute"].includes(action)) {
+    await setSilence({ clear: true });
+    out = "Đã tắt chế độ tạm im thông báo";
   } else if (["switch", "chuyển", "first"].includes(action)) {
     const a = findAccount(p, account);
     if (!a || a.is_paused) out = `Không tìm thấy đúng một account khớp "${account}"`;
@@ -412,7 +505,7 @@ async function shortcut(input) {
       }
     }
   } else {
-    out = `Lệnh không hỗ trợ: "${action}". Dùng: status | json | switch <account> | enable <account> | disable <account>`;
+    out = `Lệnh không hỗ trợ: "${action}". Dùng: status | alerts | silence <30m|2h> | unsilence | json | switch <account> | enable <account> | disable <account>`;
   }
   Script.setShortcutOutput(out);
   return out;
