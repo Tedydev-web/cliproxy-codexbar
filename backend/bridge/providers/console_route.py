@@ -157,3 +157,63 @@ class ConsoleRouteProvider:
             )
 
         return self._edit({console_id: fn})
+
+    def upsert_key(self, api_key, key_id=None, probe=True):
+        key = str(api_key or "").strip()
+        if not key.startswith("sk-ant-api") or len(key) < 30 or any(c.isspace() for c in key):
+            return 400, {"ok": False, "error": "Anthropic Console API key phải bắt đầu bằng sk-ant-api..."}
+
+        probe_state, org = ("skipped", "")
+        if probe:
+            probe_state, org = probe_key(key, self._org_cache)
+            if probe_state == "invalid":
+                return 400, {"ok": False, "error": "Anthropic từ chối API key này (401/403). Chưa lưu."}
+
+        with config_file.LOCK:
+            try:
+                text = self._read()
+            except OSError as e:
+                return 500, {"ok": False, "error": f"Không đọc được config.yaml: {e}"}
+
+            entries = self._entries(text)
+            target_id = str(key_id or "").strip()
+            known_ids = [e["id"] for e in entries]
+
+            if target_id and target_id in known_ids:
+                def repl(m):
+                    if m.group(2) != target_id:
+                        return m.group(0)
+                    return KEY.sub(lambda km: km.group(0).replace(km.group(1), key), m.group(0), count=1)
+
+                new_text = ENTRY.sub(repl, text)
+                config_file.write_in_place(new_text, text, ".bak-console-key")
+                created = False
+            else:
+                if target_id and not is_console_id(target_id):
+                    return 400, {"ok": False, "error": f"Tên key không hợp lệ: {target_id} (dạng capi1, capi2...)"}
+                if not target_id:
+                    next_num = max((int(i[4:]) for i in known_ids), default=0) + 1
+                    target_id = f"capi{next_num}"
+                matches = list(ENTRY.finditer(text))
+                if not matches:
+                    return 500, {"ok": False, "error": "Không tìm thấy khối console-capi trong config.yaml để thêm mới"}
+                last = matches[-1]
+                indent = last.group(1)
+                sub = indent + "  "
+                new_block = (
+                    f"{indent}- name: console-{target_id}\n"
+                    f"{sub}priority: 1\n"
+                    f"{sub}base-url: https://api.anthropic.com\n"
+                    f"{sub}keys:\n"
+                    f"{sub}- api-key: {key}\n"
+                )
+                pos = last.end()
+                prefix = text[:pos]
+                if prefix and not prefix.endswith("\n"):
+                    prefix += "\n"
+                new_text = prefix + new_block + text[pos:]
+                config_file.write_in_place(new_text, text, ".bak-console-key")
+                created = True
+
+        self._last_probe = 0.0
+        return 200, {"ok": True, "id": target_id, "created": created, "probeState": probe_state, "org": org}

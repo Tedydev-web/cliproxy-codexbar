@@ -30,58 +30,95 @@ enum AccountAuthProvider: String {
 
 enum AccountAuthTab: String, CaseIterable, Identifiable {
     case setupToken = "Setup-token"
-    case oauth = "Đăng nhập OAuth"
+    case oauth = "OAuth"
+    case consoleKey = "API Key"
+    case projectId = "GCP Project"
     var id: String { rawValue }
 }
 
+/// Dual-stack loopback HTTP catcher (binds both 127.0.0.1 and ::1 so macOS Safari/Chrome localhost redirects work immediately).
 final class LocalOAuthCatcher {
-    private var serverFD: Int32 = -1
+    private var serverFDs: [Int32] = []
     private var stopped = false
+    private var captured = false
     private let lock = NSLock()
 
     func start(port: UInt16, expectedPath: String, onCapture: @escaping (String) -> Void) -> Bool {
         stop()
-        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
+        var opened: [Int32] = []
+        if let fd4 = bindIPv4(port: port) { opened.append(fd4) }
+        if let fd6 = bindIPv6(port: port) { opened.append(fd6) }
+        guard !opened.isEmpty else { return false }
 
+        lock.lock()
+        serverFDs = opened
+        stopped = false
+        captured = false
+        lock.unlock()
+
+        for fd in opened {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.acceptLoop(fd: fd, port: port, expectedPath: expectedPath, onCapture: onCapture)
+            }
+        }
+        return true
+    }
+
+    private func bindIPv4(port: UInt16) -> Int32? {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = port.bigEndian
         addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-
-        let bound = withUnsafePointer(to: &addr) {
+        let ok = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        guard bound == 0, Darwin.listen(fd, 4) == 0 else {
+        guard ok == 0, Darwin.listen(fd, 4) == 0 else {
             Darwin.close(fd)
-            return false
+            return nil
         }
+        return fd
+    }
 
-        lock.lock()
-        serverFD = fd
-        stopped = false
-        lock.unlock()
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.acceptLoop(fd: fd, port: port, expectedPath: expectedPath, onCapture: onCapture)
+    private func bindIPv6(port: UInt16) -> Int32? {
+        let fd = Darwin.socket(AF_INET6, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in6()
+        addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        addr.sin6_family = sa_family_t(AF_INET6)
+        addr.sin6_port = port.bigEndian
+        addr.sin6_addr = in6addr_loopback
+        let ok = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+            }
         }
-        return true
+        guard ok == 0, Darwin.listen(fd, 4) == 0 else {
+            Darwin.close(fd)
+            return nil
+        }
+        return fd
     }
 
     private func acceptLoop(fd: Int32, port: UInt16, expectedPath: String, onCapture: @escaping (String) -> Void) {
         while true {
-            var clientAddr = sockaddr()
-            var clientLen = socklen_t(MemoryLayout<sockaddr>.size)
-            let client = Darwin.accept(fd, &clientAddr, &clientLen)
-            if client < 0 {
-                break
+            var clientAddr = sockaddr_storage()
+            var clientLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            let client = withUnsafeMutablePointer(to: &clientAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.accept(fd, $0, &clientLen)
+                }
             }
+            if client < 0 { break }
 
             var buf = [UInt8](repeating: 0, count: 8192)
             let n = Darwin.recv(client, &buf, buf.count - 1, 0)
@@ -91,13 +128,22 @@ final class LocalOAuthCatcher {
             let target = parts.count >= 2 ? String(parts[1]) : ""
 
             let isCallback = target.hasPrefix(expectedPath) || target.hasPrefix("/callback") || target.hasPrefix("/oauth-callback")
+            let hasResult = isCallback && (target.contains("code=") || target.contains("error="))
             let htmlBody: String
-            if isCallback && target.contains("code=") {
+            if hasResult && target.contains("code=") {
                 htmlBody = """
                 <!doctype html><html><head><meta charset="utf-8"><title>Orbiter OAuth</title></head>
                 <body style="font-family:-apple-system,sans-serif;text-align:center;padding:48px;background:#111;color:#eee;">
                 <h2>✅ Đã nhận mã xác thực</h2>
                 <p>Orbiter đang hoàn tất đăng nhập trên node. Bạn có thể đóng tab này và quay lại Orbiter.</p>
+                </body></html>
+                """
+            } else if hasResult && target.contains("error=") {
+                htmlBody = """
+                <!doctype html><html><head><meta charset="utf-8"><title>Orbiter OAuth</title></head>
+                <body style="font-family:-apple-system,sans-serif;text-align:center;padding:48px;background:#111;color:#eee;">
+                <h2>Đăng nhập đã bị huỷ</h2>
+                <p>Bạn có thể đóng tab này và thử lại trong Orbiter.</p>
                 </body></html>
                 """
             } else {
@@ -114,11 +160,17 @@ final class LocalOAuthCatcher {
             }
             Darwin.close(client)
 
-            if isCallback && target.contains("code=") {
-                let fullURL = "http://localhost:\(port)\(target)"
-                self.stop()
-                DispatchQueue.main.async {
-                    onCapture(fullURL)
+            if hasResult {
+                lock.lock()
+                let firstCapture = !captured
+                captured = true
+                lock.unlock()
+                if firstCapture {
+                    let fullURL = "http://localhost:\(port)\(target)"
+                    self.stop()
+                    DispatchQueue.main.async {
+                        onCapture(fullURL)
+                    }
                 }
                 break
             }
@@ -133,10 +185,10 @@ final class LocalOAuthCatcher {
     func stop() {
         lock.lock()
         stopped = true
-        let fd = serverFD
-        serverFD = -1
+        let fds = serverFDs
+        serverFDs = []
         lock.unlock()
-        if fd >= 0 {
+        for fd in fds where fd >= 0 {
             Darwin.shutdown(fd, SHUT_RDWR)
             Darwin.close(fd)
         }
@@ -155,12 +207,16 @@ final class AccountAuthViewModel: ObservableObject {
     @Published var selectedTab: AccountAuthTab
     @Published var email: String
     @Published var setupToken: String = ""
-    @Published var manualCallbackURL: String = ""
+    @Published var consoleKeyId: String
+    @Published var consoleApiKey: String = ""
+    @Published var projectId: String
+    @Published var manualCallbackInput: String = ""
 
     @Published var oauthState: String = ""
     @Published var oauthURL: String = ""
     @Published var redirectPort: UInt16
     @Published var listeningLocally: Bool = false
+    @Published var remainingSeconds: Int = 0
 
     @Published var isBusy: Bool = false
     @Published var statusText: String = ""
@@ -168,23 +224,85 @@ final class AccountAuthViewModel: ObservableObject {
     @Published var successText: String = ""
 
     private let catcher = LocalOAuthCatcher()
+    private var countdownTimer: Timer?
 
-    init(state: QuotaState, provider: AccountAuthProvider, email: String? = nil, initialTab: AccountAuthTab? = nil) {
+    var availableTabs: [AccountAuthTab] {
+        switch provider {
+        case .claude: return [.setupToken, .oauth, .consoleKey]
+        case .antigravity: return isAddNew ? [.oauth] : [.oauth, .projectId]
+        }
+    }
+
+    init(
+        state: QuotaState,
+        provider: AccountAuthProvider,
+        email: String? = nil,
+        initialTab: AccountAuthTab? = nil,
+        consoleKeyId: String? = nil,
+        projectId: String? = nil
+    ) {
         self.state = state
         self.provider = provider
         let cleanEmail = (email ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         self.email = cleanEmail
-        self.isAddNew = cleanEmail.isEmpty
+        self.isAddNew = cleanEmail.isEmpty && (consoleKeyId ?? "").isEmpty
+        self.consoleKeyId = (consoleKeyId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.projectId = (projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         self.redirectPort = provider.defaultPort
-        if provider == .antigravity {
-            self.selectedTab = .oauth
+        if let tab = initialTab {
+            self.selectedTab = tab
         } else {
-            self.selectedTab = initialTab ?? .setupToken
+            self.selectedTab = provider == .antigravity ? .oauth : .setupToken
         }
     }
 
     func cleanup() {
         catcher.stop()
+        countdownTimer?.invalidate()
+        countdownTimer = nil
+    }
+
+    private func startCountdown(seconds: Int) {
+        countdownTimer?.invalidate()
+        remainingSeconds = max(0, seconds)
+        countdownTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            if self.remainingSeconds > 0 {
+                self.remainingSeconds -= 1
+            } else {
+                self.cleanup()
+                self.listeningLocally = false
+                if !self.oauthState.isEmpty {
+                    self.oauthState = ""
+                    self.statusText = ""
+                    self.errorText = "Phiên OAuth đã hết hạn. Vui lòng bấm Mở trình duyệt đăng nhập lại."
+                }
+            }
+        }
+    }
+
+    var countdownLabel: String {
+        let m = remainingSeconds / 60
+        let s = remainingSeconds % 60
+        return String(format: "%d:%02d", m, s)
+    }
+
+    func launchClaudeSetupTokenTerminal() {
+        let script = """
+        tell application "Terminal"
+            activate
+            do script "claude setup-token"
+        end tell
+        """
+        if let appleScript = NSAppleScript(source: script) {
+            var err: NSDictionary?
+            appleScript.executeAndReturnError(&err)
+            if err != nil {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString("claude setup-token", forType: .string)
+                statusText = "Đã copy lệnh `claude setup-token` vào Clipboard — hãy mở Terminal và dán chạy."
+            }
+        }
     }
 
     func submitSetupToken() {
@@ -243,13 +361,100 @@ final class AccountAuthViewModel: ObservableObject {
         }.resume()
     }
 
+    func submitConsoleApiKey() {
+        let cleanKey = consoleApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleanKey.hasPrefix("sk-ant-api") else {
+            errorText = "Anthropic Console API key phải bắt đầu bằng sk-ant-api..."
+            return
+        }
+        guard let url = URL(string: "\(state.baseUrl)/v1/claude-api-key") else { return }
+
+        errorText = ""
+        successText = ""
+        isBusy = true
+        statusText = "Đang kiểm tra Console API key với Anthropic và lưu vào config.yaml..."
+
+        var payload: [String: Any] = ["api_key": cleanKey, "probe": true]
+        let cleanId = consoleKeyId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanId.isEmpty {
+            payload["id"] = cleanId
+        }
+
+        var req = state.authedRequest(url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 25
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+        URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isBusy = false
+                self.statusText = ""
+                if code == 200, json?["ok"] as? Bool == true {
+                    let savedId = json?["id"] as? String ?? "capi"
+                    let org = json?["org"] as? String ?? ""
+                    let pState = json?["probeState"] as? String ?? "ok"
+                    let orgNote = org.isEmpty ? "" : " · \(org)"
+                    let balNote = pState == "no_credit" ? " (lưu ý: key đang hết credit)" : " (hợp lệ)"
+                    self.successText = "Đã lưu Console API key [\(savedId)\(orgNote)]\(balNote)"
+                    self.consoleApiKey = ""
+                    self.state.fetchData()
+                } else {
+                    self.errorText = json?["error"] as? String ?? error?.localizedDescription ?? "Lỗi HTTP \(code)"
+                }
+            }
+        }.resume()
+    }
+
+    func submitProjectId() {
+        let cleanEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanProj = projectId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanEmail.isEmpty, !cleanProj.isEmpty else {
+            errorText = "Vui lòng nhập đầy đủ email và GCP Project ID."
+            return
+        }
+        guard let url = URL(string: "\(state.baseUrl)/v1/agy-set-project") else { return }
+        errorText = ""
+        successText = ""
+        isBusy = true
+        statusText = "Đang cập nhật GCP Project ID trên node..."
+
+        var req = state.authedRequest(url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 15
+        req.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "email": cleanEmail,
+            "project_id": cleanProj
+        ])
+
+        URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isBusy = false
+                self.statusText = ""
+                if code == 200, json?["ok"] as? Bool == true {
+                    self.successText = "Đã cập nhật Project ID của \(cleanEmail) thành \(cleanProj)."
+                    self.state.fetchData()
+                } else {
+                    self.errorText = json?["error"] as? String ?? error?.localizedDescription ?? "Lỗi HTTP \(code)"
+                }
+            }
+        }.resume()
+    }
+
     func startOAuth() {
         guard let url = URL(string: "\(state.baseUrl)/v1/reauth-account") else { return }
         errorText = ""
         successText = ""
         isBusy = true
         statusText = "Đang tạo phiên OAuth trên node..."
-        catcher.stop()
+        cleanup()
 
         var body: [String: Any] = ["provider": provider.rawValue]
         let cleanEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -283,48 +488,79 @@ final class AccountAuthViewModel: ObservableObject {
                 self.oauthURL = authStr
                 let portVal = json?["redirectPort"] as? Int ?? Int(self.provider.defaultPort)
                 let cbPath = json?["callbackPath"] as? String ?? (self.provider == .claude ? "/callback" : "/oauth-callback")
+                let ttl = json?["expiresInSec"] as? Int ?? 600
                 self.redirectPort = UInt16(portVal)
+                self.startCountdown(seconds: ttl)
 
                 let okListen = self.catcher.start(port: self.redirectPort, expectedPath: cbPath) { [weak self] capturedURL in
-                    self?.manualCallbackURL = capturedURL
-                    self?.completeOAuth(redirectURL: capturedURL)
+                    self?.manualCallbackInput = capturedURL
+                    self?.completeOAuth(rawInput: capturedURL)
                 }
                 self.listeningLocally = okListen
                 self.statusText = okListen
-                    ? "Đã mở trình duyệt · đang tự lắng nghe callback tại localhost:\(self.redirectPort)..."
-                    : "Đã mở trình duyệt · cổng \(self.redirectPort) đang bận, vui lòng dán URL callback bên dưới sau khi đăng nhập."
+                    ? "Đã mở trình duyệt · tự lắng nghe localhost:\(self.redirectPort) (IPv4 + IPv6). Hoặc dán mã code bên dưới."
+                    : "Đã mở trình duyệt · cổng \(self.redirectPort) đang bận — hãy dán mã code hoặc URL callback bên dưới."
                 NSWorkspace.shared.open(authURL)
             }
         }.resume()
     }
 
-    func completeOAuth(redirectURL: String? = nil) {
-        let cb = (redirectURL ?? manualCallbackURL).trimmingCharacters(in: .whitespacesAndNewlines)
+    func cancelOAuth() {
+        let st = oauthState
+        cleanup()
+        listeningLocally = false
+        oauthState = ""
+        oauthURL = ""
+        manualCallbackInput = ""
+        statusText = ""
+        errorText = ""
+        guard !st.isEmpty, let url = URL(string: "\(state.baseUrl)/v1/reauth-cancel") else { return }
+        var req = state.authedRequest(url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["state": st])
+        URLSession.shared.dataTask(with: req) { _, _, _ in }.resume()
+    }
+
+    func pasteAndCompleteOAuth() {
+        if let clip = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines), !clip.isEmpty {
+            manualCallbackInput = clip
+            completeOAuth(rawInput: clip)
+        } else {
+            errorText = "Clipboard đang trống."
+        }
+    }
+
+    func completeOAuth(rawInput: String? = nil) {
+        let cb = (rawInput ?? manualCallbackInput).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !oauthState.isEmpty else {
             errorText = "Chưa có phiên OAuth đang mở. Hãy bấm Mở trình duyệt trước."
             return
         }
         guard !cb.isEmpty else {
-            errorText = "Vui lòng dán URL callback từ trình duyệt."
+            errorText = "Vui lòng dán mã code (vd: 4/0A... hoặc code#state) hoặc URL callback đầy đủ."
             return
         }
         guard let url = URL(string: "\(state.baseUrl)/v1/reauth-complete") else { return }
 
-        catcher.stop()
+        cleanup()
         listeningLocally = false
         errorText = ""
         successText = ""
         isBusy = true
         statusText = "Đang gửi mã xác thực lên node và nạp credential..."
 
+        var payload: [String: Any] = ["state": oauthState, "redirect_url": cb]
+        let cleanProj = projectId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if provider == .antigravity && !cleanProj.isEmpty {
+            payload["project_id"] = cleanProj
+        }
+
         var req = state.authedRequest(url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.timeoutInterval = 30
-        req.httpBody = try? JSONSerialization.data(withJSONObject: [
-            "state": oauthState,
-            "redirect_url": cb
-        ])
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
         URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -343,10 +579,11 @@ final class AccountAuthViewModel: ObservableObject {
                     }
                     self.successText = msg
                     self.oauthState = ""
-                    self.manualCallbackURL = ""
+                    self.oauthURL = ""
+                    self.manualCallbackInput = ""
                     self.state.fetchData()
                 } else if json?["pending"] as? Bool == true {
-                    self.errorText = "Node vẫn đang xử lý OAuth — hãy thử bấm Hoàn tất lại sau vài giây."
+                    self.errorText = "Node vẫn đang xử lý OAuth — hãy bấm Hoàn tất lại sau vài giây."
                 } else {
                     self.errorText = json?["error"] as? String ?? error?.localizedDescription ?? "Hoàn tất OAuth thất bại (HTTP \(code))"
                 }
@@ -368,27 +605,44 @@ struct AccountAuthView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(vm.isAddNew ? "Thêm tài khoản \(vm.provider.displayName)" : "Cập nhật \(vm.provider.displayName)")
                         .font(.headline)
-                    if !vm.isAddNew {
+                    if !vm.email.isEmpty && !vm.isAddNew {
                         Text(vm.email)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    } else if !vm.consoleKeyId.isEmpty {
+                        Text("Console key: \(vm.consoleKeyId)")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
                 }
                 Spacer()
+                if !vm.oauthState.isEmpty && vm.remainingSeconds > 0 {
+                    Text("Còn \(vm.countdownLabel)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.secondary.opacity(0.14)))
+                }
             }
 
-            if vm.provider == .claude {
+            if vm.availableTabs.count > 1 {
                 Picker("Phương thức", selection: $vm.selectedTab) {
-                    ForEach(AccountAuthTab.allCases) { tab in
+                    ForEach(vm.availableTabs) { tab in
                         Text(tab.rawValue).tag(tab)
                     }
                 }
                 .pickerStyle(.segmented)
             }
 
-            if vm.selectedTab == .setupToken && vm.provider == .claude {
+            switch vm.selectedTab {
+            case .setupToken:
                 setupTokenSection
-            } else {
+            case .consoleKey:
+                consoleKeySection
+            case .projectId:
+                projectIdSection
+            case .oauth:
                 oauthSection
             }
 
@@ -398,6 +652,7 @@ struct AccountAuthView: View {
                     Text(vm.statusText)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
@@ -432,6 +687,12 @@ struct AccountAuthView: View {
             Spacer(minLength: 4)
 
             HStack {
+                if !vm.oauthState.isEmpty {
+                    Button("Huỷ phiên OAuth") {
+                        vm.cancelOAuth()
+                    }
+                    .foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button("Đóng") {
                     vm.cleanup()
@@ -441,7 +702,7 @@ struct AccountAuthView: View {
             }
         }
         .padding(18)
-        .frame(minWidth: 470, maxWidth: 470, minHeight: 330, alignment: .topLeading)
+        .frame(minWidth: 490, maxWidth: 490, minHeight: 365, alignment: .topLeading)
         .onDisappear { vm.cleanup() }
     }
 
@@ -461,7 +722,13 @@ struct AccountAuthView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button("Dán từ Clipboard") {
+                    Button("Chạy claude setup-token") {
+                        vm.launchClaudeSetupTokenTerminal()
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                    Text("·").foregroundStyle(.tertiary)
+                    Button("Dán Clipboard") {
                         if let clip = NSPasteboard.general.string(forType: .string) {
                             vm.setupToken = clip.trimmingCharacters(in: .whitespacesAndNewlines)
                         }
@@ -471,7 +738,7 @@ struct AccountAuthView: View {
                 }
                 SecureField("sk-ant-oat01-...", text: $vm.setupToken)
                     .textFieldStyle(.roundedBorder)
-                Text("Chạy lệnh `claude setup-token` trên máy, sau đó dán token vào đây. Node sẽ kiểm tra với Anthropic trước khi lưu.")
+                Text("Hạn 1 năm (inference-only). Node kiểm tra trực tiếp với Anthropic trước khi lưu và tự sao lưu bản cũ.")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
@@ -487,16 +754,91 @@ struct AccountAuthView: View {
         }
     }
 
+    private var consoleKeySection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Mã khe Console (để trống để tự tạo capi mới, hoặc nhập vd: capi1 để ghi đè)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("vd: capi1 (hoặc để trống)", text: $vm.consoleKeyId)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Anthropic Console API Key (sk-ant-api03-...)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Dán Clipboard") {
+                        if let clip = NSPasteboard.general.string(forType: .string) {
+                            vm.consoleApiKey = clip.trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                }
+                SecureField("sk-ant-api03-...", text: $vm.consoleApiKey)
+                    .textFieldStyle(.roundedBorder)
+                Text("Dùng làm đường dự phòng pay-as-you-go trong config.yaml. Node kiểm tra key & tổ chức trước khi lưu.")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+
+            HStack {
+                Button(action: { vm.submitConsoleApiKey() }) {
+                    Text(vm.consoleKeyId.isEmpty ? "Kiểm tra & Thêm API Key" : "Kiểm tra & Cập nhật \(vm.consoleKeyId)")
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(vm.isBusy)
+                Spacer()
+            }
+        }
+    }
+
+    private var projectIdSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Dùng khi tài khoản Google Workspace / Enterprise yêu cầu GCP Project ID riêng cho Cloud Code.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("GCP Project ID")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("vd: aicode-consumers", text: $vm.projectId)
+                    .textFieldStyle(.roundedBorder)
+            }
+            HStack {
+                Button("Lưu Project ID") {
+                    vm.submitProjectId()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(vm.isBusy || vm.projectId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Spacer()
+            }
+        }
+    }
+
     private var oauthSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(
                 vm.provider == .claude
-                    ? "Mở trình duyệt để đăng nhập OAuth Claude (cấp lại hoặc thêm tài khoản mới). Orbiter tự bắt callback tại localhost:\(vm.redirectPort) và đẩy thẳng lên node."
-                    : "Mở trình duyệt để đăng nhập Google OAuth cho Antigravity (Gemini). Có thể đăng nhập lại tài khoản cũ hoặc thêm tài khoản Google mới vào pool."
+                    ? "Đăng nhập OAuth Claude (Pro/Max/Ultra). Tự bắt callback tại localhost:\(vm.redirectPort) hoặc dán trực tiếp mã code / code#state / URL callback."
+                    : "Đăng nhập Google OAuth cho Antigravity (Gemini). Tự bắt callback tại localhost:\(vm.redirectPort), hoặc dán trực tiếp mã code (4/0A…) hay URL trang trả về."
             )
             .font(.footnote)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
+
+            if vm.provider == .antigravity {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("GCP Project ID (tuỳ chọn — dành cho Gemini Enterprise / Workspace)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("Để trống cho tài khoản Google cá nhân / Pro / Ultra", text: $vm.projectId)
+                        .textFieldStyle(.roundedBorder)
+                }
+            }
 
             HStack(spacing: 8) {
                 Button(action: { vm.startOAuth() }) {
@@ -516,16 +858,32 @@ struct AccountAuthView: View {
             if !vm.oauthState.isEmpty {
                 Divider()
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Hoặc dán URL callback thủ công (nếu đăng nhập trên máy khác)")
+                    HStack {
+                        Text(vm.provider == .antigravity
+                             ? "Dán mã xác thực (4/0A…) hoặc URL callback đầy đủ"
+                             : "Dán mã code / code#state hoặc URL callback đầy đủ")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Dán & Hoàn tất") {
+                            vm.pasteAndCompleteOAuth()
+                        }
+                        .buttonStyle(.link)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .disabled(vm.isBusy)
+                    }
                     HStack(spacing: 6) {
-                        TextField("http://localhost:\(vm.redirectPort)/...", text: $vm.manualCallbackURL)
-                            .textFieldStyle(.roundedBorder)
+                        TextField(
+                            vm.provider == .antigravity
+                                ? "4/0A... hoặc http://localhost:\(vm.redirectPort)/oauth-callback?..."
+                                : "code#state hoặc http://localhost:\(vm.redirectPort)/callback?...",
+                            text: $vm.manualCallbackInput
+                        )
+                        .textFieldStyle(.roundedBorder)
                         Button("Hoàn tất") {
                             vm.completeOAuth()
                         }
-                        .disabled(vm.isBusy || vm.manualCallbackURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(vm.isBusy || vm.manualCallbackInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
             }

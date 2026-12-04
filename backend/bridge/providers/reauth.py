@@ -17,22 +17,28 @@ BACKUPS_DIR = os.path.join(CLIPROXY_HOME, "backups")
 OAUTH_PROXY_URL = os.environ.get("CLIPROXY_OAUTH_PROXY_URL", "").strip()
 STATE_TTL_SEC = 600
 COMPLETE_WAIT_SEC = 12
+MAX_CALLBACK_LEN = 16384
+RAW_CODE_RE = re.compile(r"^[A-Za-z0-9._/~:%+-]{8,2048}$")
 
 PROVIDER_CONFIG = {
     "claude": {
         "prefix": "claude-",
-        "auth_path_v0": "/anthropic-auth-url",
+        "auth_path_v0": "/anthropic-auth-url?is_webui=true",
+        "v8_provider": "claude",
         "callback_provider": "anthropic",
         "callback_paths": ("/callback",),
         "redirect_port": 54545,
+        "default_redirect_uri": "http://localhost:54545/callback",
         "accounts_key": "claude",
     },
     "antigravity": {
         "prefix": "antigravity-",
-        "auth_path_v0": "/antigravity-auth-url",
+        "auth_path_v0": "/antigravity-auth-url?is_webui=true",
+        "v8_provider": "antigravity",
         "callback_provider": "antigravity",
         "callback_paths": ("/oauth-callback", "/callback"),
         "redirect_port": 51121,
+        "default_redirect_uri": "http://localhost:51121/oauth-callback",
         "accounts_key": "agy",
     },
 }
@@ -96,6 +102,14 @@ def _write_json_atomic(path, data, mode=0o600):
     os.replace(tmp, path)
 
 
+def _is_json_text(body):
+    try:
+        json.loads(body)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
 def _mgmt_call(path, method="GET", body=None, timeout=15, v8=False):
     try:
         return (mgmt.call_v8 if v8 else mgmt.call_v0)(path, method, body, timeout)
@@ -111,23 +125,54 @@ def _prune(now):
         del _pending[state]
 
 
+def _extract_redirect_info(auth_url, cfg):
+    fallback_uri = cfg["default_redirect_uri"]
+    fallback_port = cfg["redirect_port"]
+    fallback_path = cfg["callback_paths"][0]
+    try:
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(auth_url).query)
+        raw_uri = (q.get("redirect_uri") or [""])[0]
+        if raw_uri:
+            parts = urllib.parse.urlsplit(raw_uri)
+            port = parts.port or fallback_port
+            path = parts.path or fallback_path
+            return raw_uri, port, path
+    except Exception:
+        pass
+    return fallback_uri, fallback_port, fallback_path
+
+
 def start(email=None, provider="claude"):
     prov = normalize_provider(provider)
     cfg = PROVIDER_CONFIG[prov]
+    v8_body = {"provider": cfg["v8_provider"]}
     if prov == "claude" and OAUTH_PROXY_URL:
-        res = _mgmt_call("/oauth/auth-url", "POST", {"provider": "claude", "proxy_url": OAUTH_PROXY_URL}, v8=True)
-    else:
-        res = _mgmt_call(cfg["auth_path_v0"])
+        v8_body["proxy_url"] = OAUTH_PROXY_URL
+
+    try:
+        res = mgmt.call_v8("/oauth/auth-url", "POST", v8_body, timeout=15)
+    except mgmt.MgmtError as e:
+        if e.status == 404 and not _is_json_text(e.body) and not (prov == "claude" and OAUTH_PROXY_URL):
+            res = _mgmt_call(cfg["auth_path_v0"])
+        else:
+            status = e.status if 400 <= e.status < 500 else 502
+            raise ReauthError(status, f"CLIProxy từ chối yêu cầu ({e.status}): {e.body[:160]}")
+    except OSError as e:
+        raise ReauthError(502, f"Không gọi được CLIProxy: {e}")
+
     state, url = res.get("state"), res.get("url")
     if not state or not url:
         raise ReauthError(502, "CLIProxy không trả về phiên OAuth")
+    redirect_uri, redirect_port, callback_path = _extract_redirect_info(url, cfg)
     now = time.time()
+    clean_email = (email or "").strip() or None
     with _lock:
         _prune(now)
         _pending[state] = {
             "provider": prov,
-            "email": (email or "").strip() or None,
+            "email": clean_email,
             "started": now,
+            "redirect_uri": redirect_uri,
             "before": _provider_files(cfg["prefix"]),
             "result": None,
         }
@@ -136,11 +181,92 @@ def start(email=None, provider="claude"):
         "provider": prov,
         "state": state,
         "url": url,
-        "email": (email or "").strip() or None,
-        "redirectPort": cfg["redirect_port"],
-        "callbackPath": cfg["callback_paths"][0],
+        "email": clean_email,
+        "redirectUri": redirect_uri,
+        "redirectPort": redirect_port,
+        "callbackPath": callback_path,
         "expiresInSec": STATE_TTL_SEC,
+        "expiresAt": datetime.fromtimestamp(now + STATE_TTL_SEC, timezone.utc).isoformat(),
     }
+
+
+def _check_single_param(query, name, label):
+    vals = query.get(name, [])
+    if len(vals) > 1:
+        raise ReauthError(400, f"Tham số {label} bị lặp trong URL callback")
+    return vals[0] if vals else ""
+
+
+def _build_canonical_callback(redirect_uri, code, state, scope=""):
+    params = [("code", code), ("state", state)]
+    if scope:
+        params.append(("scope", scope))
+    return f"{redirect_uri}?{urllib.parse.urlencode(params)}"
+
+
+def normalize_callback_input(raw_input, expected_state, expected_redirect_uri, provider="claude"):
+    """Accept full callback URL, Anthropic code#state, query fragment, or raw authorization code."""
+    prov = normalize_provider(provider)
+    val = str(raw_input or "").strip()
+    if not val:
+        raise ReauthError(400, "Vui lòng dán mã xác thực (code) hoặc URL callback đầy đủ.")
+    if len(val) > MAX_CALLBACK_LEN or any(c in val for c in ("\r", "\n")):
+        raise ReauthError(400, "Dữ liệu callback không hợp lệ (quá dài hoặc có xuống dòng).")
+
+    # 1. Full URL (http://localhost:..., http://127.0.0.1:..., https://antigravity.google/oauth-callback?...)
+    if val.startswith("http://") or val.startswith("https://"):
+        parts = urllib.parse.urlsplit(val)
+        if parts.username or parts.password:
+            raise ReauthError(400, "URL callback không được chứa thông tin đăng nhập.")
+        query = urllib.parse.parse_qs(parts.query, keep_blank_values=False)
+        err = _check_single_param(query, "error", "error")
+        code = _check_single_param(query, "code", "code")
+        st = _check_single_param(query, "state", "state")
+        iss = _check_single_param(query, "iss", "iss")
+        scope = _check_single_param(query, "scope", "scope")
+        if prov == "antigravity" and iss and iss != "https://accounts.google.com":
+            raise ReauthError(400, "URL callback không đến từ trang đăng nhập Google.")
+        if err and code:
+            raise ReauthError(400, "URL callback không hợp lệ (vừa có code vừa có error).")
+        if err:
+            if "access_denied" in err or "cancel" in err:
+                raise ReauthError(400, "Bạn đã từ chối hoặc huỷ quyền đăng nhập trên trình duyệt.")
+            raise ReauthError(400, f"Nhà cung cấp trả về lỗi đăng nhập: {err}")
+        if not code:
+            raise ReauthError(400, "Không tìm thấy mã code trong URL callback.")
+        if st and st != expected_state:
+            raise ReauthError(400, "URL callback không khớp phiên đăng nhập hiện tại (state khác).")
+        return _build_canonical_callback(expected_redirect_uri, code, expected_state, scope)
+
+    # 2. Query-only fragment (code=...&state=... or ?code=...)
+    if "code=" in val:
+        query = urllib.parse.parse_qs(val.lstrip("?"), keep_blank_values=False)
+        err = _check_single_param(query, "error", "error")
+        code = _check_single_param(query, "code", "code")
+        st = _check_single_param(query, "state", "state")
+        if err:
+            raise ReauthError(400, f"Đăng nhập bị từ chối: {err}")
+        if not code:
+            raise ReauthError(400, "Không tìm thấy mã code.")
+        if st and st != expected_state:
+            raise ReauthError(400, "Mã state không khớp phiên đăng nhập hiện tại.")
+        return _build_canonical_callback(expected_redirect_uri, code, expected_state)
+
+    # 3. Anthropic code#state format
+    if "#" in val:
+        code, st = val.split("#", 1)
+        code, st = code.strip(), st.strip()
+        if not code or not RAW_CODE_RE.match(code):
+            raise ReauthError(400, "Mã xác thực dạng code#state không hợp lệ.")
+        if st and st != expected_state:
+            raise ReauthError(400, "Phần state trong code#state không khớp phiên hiện tại.")
+        return _build_canonical_callback(expected_redirect_uri, code, expected_state)
+
+    # 4. Raw authorization code (e.g. Google AGY 4/0AanRRrt... or standalone OAuth code)
+    if RAW_CODE_RE.match(val):
+        return _build_canonical_callback(expected_redirect_uri, val, expected_state)
+
+    raise ReauthError(400, "Không nhận diện được mã xác thực. Hãy dán mã code (vd: 4/0A...) hoặc URL callback đầy đủ.")
 
 
 def callback_state(redirect_url, provider="claude"):
@@ -154,7 +280,13 @@ def callback_state(redirect_url, provider="claude"):
     return query["state"][0]
 
 
-def complete(state, redirect_url):
+def cancel(state):
+    with _lock:
+        removed = _pending.pop(state, None)
+    return {"ok": True, "cancelled": removed is not None}
+
+
+def complete(state, redirect_url, project_id=None):
     with _lock:
         _prune(time.time())
         job = _pending.get(state)
@@ -162,9 +294,15 @@ def complete(state, redirect_url):
         raise ReauthError(404, "Phiên đăng nhập không tồn tại hoặc đã hết hạn")
     prov = job.get("provider", "claude")
     cfg = PROVIDER_CONFIG[prov]
-    if callback_state(redirect_url, prov) != state:
-        raise ReauthError(400, "state trong redirect_url không khớp phiên")
-    _mgmt_call("/oauth-callback", "POST", {"provider": cfg["callback_provider"], "redirect_url": redirect_url.strip()})
+    canonical_url = normalize_callback_input(
+        redirect_url,
+        expected_state=state,
+        expected_redirect_uri=job.get("redirect_uri") or cfg["default_redirect_uri"],
+        provider=prov,
+    )
+    if project_id:
+        job["project_id"] = str(project_id).strip()
+    _mgmt_call("/oauth-callback", "POST", {"provider": cfg["callback_provider"], "redirect_url": canonical_url})
     return status(state, wait=COMPLETE_WAIT_SEC)
 
 
@@ -264,6 +402,13 @@ def _finalize(job):
                 "authorizedAt": stamp,
                 "status": "active",
             }
+        # Apply optional GCP project_id for Antigravity Enterprise/Workspace accounts
+        if prov == "antigravity" and job.get("project_id"):
+            target_path = os.path.join(AUTH_DIR, target)
+            cred = _read_json(target_path)
+            if cred:
+                cred["project_id"] = job["project_id"]
+                _write_json_atomic(target_path, cred, mode=0o600)
         ordered = prov_doc.setdefault("drainOrder", {}).setdefault("orderedIds", [])
         if email not in ordered:
             ordered.append(email)

@@ -349,7 +349,10 @@ class BridgeApiHandler(BaseHTTPRequestHandler):
             self.reauth_respond(reauth.start, req_data.get("email"), req_data.get("provider", "claude"))
 
         elif self.path.startswith("/v1/reauth-complete"):
-            self.reauth_respond(reauth.complete, req_data.get("state"), req_data.get("redirect_url"))
+            self.reauth_respond(reauth.complete, req_data.get("state"), req_data.get("redirect_url"), req_data.get("project_id"))
+
+        elif self.path.startswith("/v1/reauth-cancel"):
+            self.reauth_respond(reauth.cancel, req_data.get("state"))
 
         elif self.path.startswith("/v1/claude-setup-token"):
             self.reauth_respond(
@@ -358,6 +361,42 @@ class BridgeApiHandler(BaseHTTPRequestHandler):
                 req_data.get("token"),
                 bool(req_data.get("probe", True)),
             )
+
+        elif self.path.startswith("/v1/claude-api-key"):
+            if not self.console_provider:
+                self.send_json(503, {"error": "Console route provider unavailable"})
+                return
+            status, result = self.console_provider.upsert_key(
+                req_data.get("api_key"),
+                key_id=req_data.get("id"),
+                probe=bool(req_data.get("probe", True)),
+            )
+            self.send_json(status, result)
+
+        elif self.path.startswith("/v1/agy-set-priority"):
+            if not self.agy_provider:
+                self.send_json(503, {"error": "Antigravity provider unavailable"})
+                return
+            status, result = self.agy_provider.set_primary(req_data.get("email"))
+            self.send_json(status, result)
+
+        elif self.path.startswith("/v1/agy-set-enabled"):
+            if not self.agy_provider:
+                self.send_json(503, {"error": "Antigravity provider unavailable"})
+                return
+            enabled = req_data.get("enabled")
+            if not isinstance(enabled, bool):
+                self.send_json(400, {"error": "Need 'email' and boolean 'enabled'"})
+                return
+            status, result = self.agy_provider.set_account_enabled(req_data.get("email"), enabled)
+            self.send_json(status, result)
+
+        elif self.path.startswith("/v1/agy-set-project"):
+            if not self.agy_provider:
+                self.send_json(503, {"error": "Antigravity provider unavailable"})
+                return
+            status, result = self.agy_provider.set_project_id(req_data.get("email"), req_data.get("project_id"))
+            self.send_json(status, result)
 
         else:
             self.send_json(404, {"error": "Endpoint not found"})

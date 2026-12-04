@@ -327,6 +327,8 @@ struct CompactAccountRowView: View {
     var onToggleEnabled: (() -> Void)? = nil
     var onUpdateSetupToken: (() -> Void)? = nil
     var onReauthOAuth: (() -> Void)? = nil
+    var extraMenuTitle: String? = nil
+    var onExtraMenu: (() -> Void)? = nil
     var unavailableLabel: String = "Hết hạn"
     var statusText: String? = nil
     var title: String? = nil
@@ -371,6 +373,10 @@ struct CompactAccountRowView: View {
             if let onReauthOAuth = onReauthOAuth {
                 if onUpdateSetupToken == nil { Divider() }
                 Button("Đăng nhập lại OAuth…", action: onReauthOAuth)
+            }
+            if let extraTitle = extraMenuTitle, let onExtra = onExtraMenu {
+                if onUpdateSetupToken == nil && onReauthOAuth == nil { Divider() }
+                Button(extraTitle, action: onExtra)
             }
             Divider()
             Button("Copy email") {
@@ -825,6 +831,8 @@ struct ClaudeFullCardView: View {
                         onToggleEnabled: row.isPaused ? nil : { AppDelegate.shared?.confirmToggleEnabled(email: row.id, enable: row.isDisabled) },
                         onUpdateSetupToken: row.isConsole ? nil : { AppDelegate.shared?.openAccountAuth(provider: .claude, email: row.id, initialTab: .setupToken) },
                         onReauthOAuth: row.isConsole ? nil : { AppDelegate.shared?.openAccountAuth(provider: .claude, email: row.id, initialTab: .oauth) },
+                        extraMenuTitle: row.isConsole ? "Cập nhật Console API key…" : nil,
+                        onExtraMenu: row.isConsole ? { AppDelegate.shared?.openAccountAuth(provider: .claude, initialTab: .consoleKey, consoleKeyId: row.id) } : nil,
                         unavailableLabel: row.unavailableLabel,
                         statusText: row.statusText,
                         title: row.title,
@@ -1043,10 +1051,19 @@ struct AntigravityFullCardView: View {
                         isDisabled: acc.disabled,
                         onMoveUp: nil,
                         onMoveDown: nil,
-                        onSwitch: { AppDelegate.shared?.openAccountAuth(provider: .antigravity, email: acc.email, initialTab: .oauth) },
-                        onReauthOAuth: { AppDelegate.shared?.openAccountAuth(provider: .antigravity, email: acc.email, initialTab: .oauth) },
+                        onSwitch: {
+                            if agyList.count > 1 && !acc.isPaused && !acc.disabled && acc.email.lowercased() != self.state.agyEmail.lowercased() {
+                                AppDelegate.shared?.confirmAgySwitch(to: acc.email)
+                            } else {
+                                AppDelegate.shared?.openAccountAuth(provider: .antigravity, email: acc.email, initialTab: .oauth, projectId: acc.projectId)
+                            }
+                        },
+                        onToggleEnabled: acc.isPaused || agyList.count <= 1 ? nil : { AppDelegate.shared?.confirmAgyToggleEnabled(email: acc.email, enable: acc.disabled) },
+                        onReauthOAuth: { AppDelegate.shared?.openAccountAuth(provider: .antigravity, email: acc.email, initialTab: .oauth, projectId: acc.projectId) },
+                        extraMenuTitle: acc.isPaused ? nil : "Sửa GCP Project ID…",
+                        onExtraMenu: acc.isPaused ? nil : { AppDelegate.shared?.openAccountAuth(provider: .antigravity, email: acc.email, initialTab: .projectId, projectId: acc.projectId) },
                         unavailableLabel: acc.isPaused ? "Cách ly" : "Đang tắt",
-                        statusText: acc.isPaused ? nil : "Hoạt động"
+                        statusText: acc.isPaused ? nil : (acc.email.lowercased() == self.state.agyEmail.lowercased() ? "Đang dùng" : "Sẵn sàng")
                     )
                 }
             }
@@ -1636,6 +1653,42 @@ class QuotaState: ObservableObject {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
                     self.switchingMessage = ""
                 }
+            }
+        }.resume()
+    }
+
+    func setAgyPrimary(email: String, onError: @escaping (String) -> Void) {
+        guard let url = URL(string: "\(self.baseUrl)/v1/agy-set-priority") else { return }
+        var req = authedRequest(url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["email": email])
+        URLSession.shared.dataTask(with: req) { data, response, error in
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let body = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            DispatchQueue.main.async {
+                if status != 200 {
+                    onError(body?["error"] as? String ?? error?.localizedDescription ?? "HTTP \(status)")
+                }
+                self.fetchData()
+            }
+        }.resume()
+    }
+
+    func setAgyEnabled(email: String, enabled: Bool, onError: @escaping (String) -> Void) {
+        guard let url = URL(string: "\(self.baseUrl)/v1/agy-set-enabled") else { return }
+        var req = authedRequest(url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["email": email, "enabled": enabled])
+        URLSession.shared.dataTask(with: req) { data, response, error in
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let body = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            DispatchQueue.main.async {
+                if status != 200 {
+                    onError(body?["error"] as? String ?? error?.localizedDescription ?? "HTTP \(status)")
+                }
+                self.fetchData()
             }
         }.resume()
     }
@@ -2533,16 +2586,29 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         openAccountAuth(provider: .antigravity)
     }
 
-    func openAccountAuth(provider: AccountAuthProvider, email: String? = nil, initialTab: AccountAuthTab? = nil) {
+    func openAccountAuth(
+        provider: AccountAuthProvider,
+        email: String? = nil,
+        initialTab: AccountAuthTab? = nil,
+        consoleKeyId: String? = nil,
+        projectId: String? = nil
+    ) {
         claudeItem?.menu?.cancelTracking()
         agyItem?.menu?.cancelTracking()
         if let old = accountAuthWindow {
             old.close()
             accountAuthWindow = nil
         }
-        let vm = AccountAuthViewModel(state: state, provider: provider, email: email, initialTab: initialTab)
+        let vm = AccountAuthViewModel(
+            state: state,
+            provider: provider,
+            email: email,
+            initialTab: initialTab,
+            consoleKeyId: consoleKeyId,
+            projectId: projectId
+        )
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 470, height: 350),
+            contentRect: NSRect(x: 0, y: 0, width: 490, height: 380),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -2551,14 +2617,56 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             window?.close()
         }))
         window.contentView = hosting
-        window.title = (email == nil || email!.isEmpty)
-            ? "Thêm tài khoản \(provider.displayName)"
-            : "Cập nhật \(provider.displayName) · \(email!)"
+        if let cid = consoleKeyId, !cid.isEmpty {
+            window.title = "Cập nhật Console API Key · \(cid)"
+        } else if let em = email, !em.isEmpty {
+            window.title = "Cập nhật \(provider.displayName) · \(em)"
+        } else {
+            window.title = "Thêm tài khoản \(provider.displayName)"
+        }
         window.isReleasedWhenClosed = false
         window.center()
         self.accountAuthWindow = window
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
+    }
+
+    func confirmAgySwitch(to email: String) {
+        let alert = NSAlert()
+        alert.messageText = "Chuyển tài khoản Antigravity ưu tiên?"
+        alert.informativeText = "Đặt \(email) làm tài khoản Antigravity (Gemini) số #1 trên node."
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "Đặt làm #1")
+        alert.addButton(withTitle: "Hủy bỏ")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        state.setAgyPrimary(email: email) { msg in
+            let err = NSAlert()
+            err.messageText = "Không chuyển được tài khoản AGY"
+            err.informativeText = msg
+            err.alertStyle = .critical
+            NSApp.activate(ignoringOtherApps: true)
+            err.runModal()
+        }
+    }
+
+    func confirmAgyToggleEnabled(email: String, enable: Bool) {
+        let alert = NSAlert()
+        alert.messageText = enable ? "Bật tài khoản AGY?" : "Tắt tài khoản AGY?"
+        alert.informativeText = enable ? "\(email)\n\nCho phép CLIProxy dùng lại tài khoản này." : "\(email)\n\nTạm ngưng tài khoản này trong pool Antigravity."
+        alert.alertStyle = enable ? .informational : .warning
+        alert.addButton(withTitle: enable ? "Bật" : "Tắt")
+        alert.addButton(withTitle: "Hủy bỏ")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        state.setAgyEnabled(email: email, enabled: enable) { msg in
+            let err = NSAlert()
+            err.messageText = enable ? "Không bật được tài khoản AGY" : "Không tắt được tài khoản AGY"
+            err.informativeText = msg
+            err.alertStyle = .critical
+            NSApp.activate(ignoringOtherApps: true)
+            err.runModal()
+        }
     }
     
     @objc func settingsClicked() {

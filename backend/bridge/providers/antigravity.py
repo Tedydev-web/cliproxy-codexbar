@@ -12,7 +12,7 @@ import urllib.error
 import base64
 
 from core import mgmt
-from core.config import AUTH_DIR, CLIPROXY_HOME, get_agy_auth_file, AGY_CACHE_SEC, AGY_USER_AGENT, AGY_HUB_USER_AGENT
+from core.config import ACCOUNTS_FILE, AUTH_DIR, CLIPROXY_HOME, get_agy_auth_file, AGY_CACHE_SEC, AGY_USER_AGENT, AGY_HUB_USER_AGENT
 from core.utils import fmt_relative_reset_from_iso, fmt_local_datetime, parse_iso_datetime
 
 WEEKLY_HORIZON_HOURS = 36
@@ -65,6 +65,28 @@ class AntigravityProvider:
         self._cache_data = None
         self._last_probe_time = 0
 
+    def _read_accounts_doc(self):
+        try:
+            with open(ACCOUNTS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _write_accounts_doc(self, data):
+        os.makedirs(os.path.dirname(ACCOUNTS_FILE), exist_ok=True)
+        tmp = f"{ACCOUNTS_FILE}.tmp.{os.getpid()}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, ACCOUNTS_FILE)
+
+    def _ordered_emails(self):
+        doc = self._read_accounts_doc()
+        return list(doc.get("providers", {}).get("agy", {}).get("drainOrder", {}).get("orderedIds", []))
+
     def list_accounts(self):
         out = []
         seen = set()
@@ -95,7 +117,99 @@ class AntigravityProvider:
                     "is_paused": is_paused,
                     "expired": str(d.get("expired") or "") if isinstance(d, dict) else "",
                 })
+        order = [e.lower() for e in self._ordered_emails()]
+        rank = {e: i for i, e in enumerate(order)}
+        out.sort(key=lambda a: (a["is_paused"], a["disabled"], rank.get(a["email"].lower(), 999), a["email"].lower()))
         return out
+
+    def _resolve_active_auth_file(self):
+        for acc in self.list_accounts():
+            if not acc["is_paused"] and not acc["disabled"]:
+                p = os.path.join(AUTH_DIR, acc["file"])
+                if os.path.exists(p):
+                    return p
+        return get_agy_auth_file()
+
+    def _find_account(self, email):
+        want = str(email or "").strip().lower()
+        for acc in self.list_accounts():
+            if acc["email"].lower() == want:
+                return acc
+        return None
+
+    def set_primary(self, email):
+        acc = self._find_account(email)
+        if not acc:
+            return 404, {"ok": False, "error": f"Không tìm thấy tài khoản Antigravity '{email}'"}
+        if acc["is_paused"] or acc["disabled"]:
+            return 409, {"ok": False, "error": f"Tài khoản '{acc['email']}' đang bị tắt hoặc cách ly"}
+        accounts = [a for a in self.list_accounts() if not a["is_paused"]]
+        new_order = [acc["email"]] + [a["email"] for a in accounts if a["email"].lower() != acc["email"].lower()]
+        doc = self._read_accounts_doc()
+        agy_doc = doc.setdefault("providers", {}).setdefault("agy", {})
+        agy_doc.setdefault("drainOrder", {})["orderedIds"] = new_order
+        self._write_accounts_doc(doc)
+        total = len(new_order)
+        for idx, em in enumerate(new_order):
+            item = self._find_account(em)
+            if item and not item["is_paused"]:
+                try:
+                    mgmt.request("credentials_fields", "PATCH", {"name": item["file"], "priority": max(1, total - idx + 1)}, timeout=5)
+                except Exception:
+                    pass
+        self.invalidate_cache()
+        return 200, {"ok": True, "primary": acc["email"], "order": new_order}
+
+    def set_account_enabled(self, email, enabled):
+        acc = self._find_account(email)
+        if not acc:
+            return 404, {"ok": False, "error": f"Không tìm thấy tài khoản Antigravity '{email}'"}
+        if acc["is_paused"]:
+            return 409, {"ok": False, "error": f"Tài khoản '{acc['email']}' đang bị cách ly — hãy đăng nhập lại OAuth"}
+        if not enabled:
+            active_others = [a for a in self.list_accounts() if not a["is_paused"] and not a["disabled"] and a["email"].lower() != acc["email"].lower()]
+            if not active_others:
+                return 409, {"ok": False, "error": "Không thể tắt tài khoản Antigravity hoạt động cuối cùng"}
+        try:
+            mgmt.request("credentials_fields", "PATCH", {"name": acc["file"], "disabled": not enabled}, timeout=5)
+        except Exception:
+            pass
+        path = os.path.join(AUTH_DIR, acc["file"])
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            data["disabled"] = not enabled
+            tmp = f"{path}.tmp.{os.getpid()}"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            os.replace(tmp, path)
+        except (OSError, ValueError) as e:
+            return 500, {"ok": False, "error": f"Không cập nhật được file credential: {e}"}
+        self.invalidate_cache()
+        return 200, {"ok": True, "email": acc["email"], "enabled": enabled}
+
+    def set_project_id(self, email, project_id):
+        acc = self._find_account(email)
+        if not acc or acc["is_paused"]:
+            return 404, {"ok": False, "error": f"Không tìm thấy tài khoản Antigravity hoạt động '{email}'"}
+        clean = str(project_id or "").strip()
+        if not clean or any(c.isspace() for c in clean) or len(clean) > 128:
+            return 400, {"ok": False, "error": "GCP Project ID không hợp lệ"}
+        path = os.path.join(AUTH_DIR, acc["file"])
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            data["project_id"] = clean
+            tmp = f"{path}.tmp.{os.getpid()}"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            os.replace(tmp, path)
+        except (OSError, ValueError) as e:
+            return 500, {"ok": False, "error": f"Không ghi được project_id: {e}"}
+        self.invalidate_cache()
+        return 200, {"ok": True, "email": acc["email"], "project_id": clean}
 
     def ensure_fresh_token(self, auth_file, auth_data):
         """Check if Google OAuth token is near expiration (<15m) and auto-refresh via CLIProxy."""
@@ -156,7 +270,7 @@ class AntigravityProvider:
         if self._cache_data and (now - self._last_probe_time < AGY_CACHE_SEC):
             return self._cache_data
 
-        auth_file = get_agy_auth_file()
+        auth_file = self._resolve_active_auth_file()
         if not os.path.exists(auth_file):
             return None
 
