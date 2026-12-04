@@ -10,6 +10,8 @@ ROUTES = {
     "credentials_fields": ("/v8/management/credentials/fields", "/v0/management/auth-files/fields"),
     "credentials_refresh": ("/v8/management/credentials/refresh", "/v0/management/auth-files/refresh"),
     "usage_queue": ("/v8/management/observability/usage/queue", "/v0/management/usage-queue"),
+    "oauth_callback": ("/v8/management/oauth/callback", "/v0/management/oauth-callback"),
+    "oauth_status": ("/v8/management/oauth/status", "/v0/management/get-auth-status"),
 }
 V8_RETRY_SEC = 3600
 _legacy_until = {}
