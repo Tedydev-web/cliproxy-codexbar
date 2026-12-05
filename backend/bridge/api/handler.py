@@ -380,6 +380,13 @@ class BridgeApiHandler(BaseHTTPRequestHandler):
             status, result = self.agy_provider.set_primary(req_data.get("email"))
             self.send_json(status, result)
 
+        elif self.path.startswith("/v1/agy-set-order"):
+            if not self.agy_provider:
+                self.send_json(503, {"error": "Antigravity provider unavailable"})
+                return
+            status, result = self.agy_provider.set_order(req_data.get("order"))
+            self.send_json(status, result)
+
         elif self.path.startswith("/v1/agy-set-enabled"):
             if not self.agy_provider:
                 self.send_json(503, {"error": "Antigravity provider unavailable"})

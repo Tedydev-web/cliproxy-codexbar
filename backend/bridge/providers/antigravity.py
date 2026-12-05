@@ -11,11 +11,24 @@ import urllib.request
 import urllib.error
 import base64
 
+from concurrent.futures import ThreadPoolExecutor
+
 from core import mgmt
 from core.config import ACCOUNTS_FILE, AUTH_DIR, CLIPROXY_HOME, get_agy_auth_file, AGY_CACHE_SEC, AGY_USER_AGENT, AGY_HUB_USER_AGENT
 from core.utils import fmt_relative_reset_from_iso, fmt_local_datetime, parse_iso_datetime
 
 WEEKLY_HORIZON_HOURS = 36
+
+
+def normalize_agy_tier(raw):
+    t = str(raw or "").strip().lower()
+    if "ultra" in t:
+        return "Ultra"
+    if "free" in t or "standard" in t or "legacy" in t:
+        return "Free"
+    if "pro" in t or "plus" in t or "g1" in t:
+        return "Pro"
+    return "Pro"
 
 
 def hours_until(raw_reset, now=None):
@@ -119,7 +132,7 @@ class AntigravityProvider:
                 })
         order = [e.lower() for e in self._ordered_emails()]
         rank = {e: i for i, e in enumerate(order)}
-        out.sort(key=lambda a: (a["is_paused"], a["disabled"], rank.get(a["email"].lower(), 999), a["email"].lower()))
+        out.sort(key=lambda a: (a["is_paused"], rank.get(a["email"].lower(), 999), a["disabled"], a["email"].lower()))
         return out
 
     def _resolve_active_auth_file(self):
@@ -137,6 +150,62 @@ class AntigravityProvider:
                 return acc
         return None
 
+    def _write_priority_to_file(self, filename, priority):
+        path = os.path.join(AUTH_DIR, filename)
+        if not os.path.exists(path):
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict) or data.get("priority") == priority:
+                return
+            data["priority"] = priority
+            tmp = f"{path}.tmp.{os.getpid()}"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            os.replace(tmp, path)
+        except (OSError, ValueError):
+            pass
+
+    def set_order(self, ordered_emails):
+        if not isinstance(ordered_emails, list) or not ordered_emails:
+            return 400, {"ok": False, "error": "Danh sách thứ tự Antigravity không hợp lệ"}
+        accounts = [a for a in self.list_accounts() if not a["is_paused"]]
+        if not accounts:
+            return 404, {"ok": False, "error": "Không có tài khoản Antigravity hoạt động"}
+        by_lower = {a["email"].lower(): a for a in accounts}
+        new_order = []
+        seen = set()
+        for raw in ordered_emails:
+            key = str(raw or "").strip().lower()
+            if key in by_lower and key not in seen:
+                new_order.append(by_lower[key]["email"])
+                seen.add(key)
+        for acc in accounts:
+            key = acc["email"].lower()
+            if key not in seen:
+                new_order.append(acc["email"])
+                seen.add(key)
+        if not new_order:
+            return 404, {"ok": False, "error": "Không khớp tài khoản Antigravity nào"}
+        doc = self._read_accounts_doc()
+        agy_doc = doc.setdefault("providers", {}).setdefault("agy", {})
+        agy_doc.setdefault("drainOrder", {})["orderedIds"] = new_order
+        self._write_accounts_doc(doc)
+        total = len(new_order)
+        for idx, em in enumerate(new_order):
+            item = by_lower.get(em.lower())
+            if item:
+                prio = max(1, total - idx + 1)
+                self._write_priority_to_file(item["file"], prio)
+                try:
+                    mgmt.request("credentials_fields", "PATCH", {"name": item["file"], "priority": prio}, timeout=5)
+                except Exception:
+                    pass
+        self.invalidate_cache()
+        return 200, {"ok": True, "primary": new_order[0], "order": new_order}
+
     def set_primary(self, email):
         acc = self._find_account(email)
         if not acc:
@@ -145,20 +214,7 @@ class AntigravityProvider:
             return 409, {"ok": False, "error": f"Tài khoản '{acc['email']}' đang bị tắt hoặc cách ly"}
         accounts = [a for a in self.list_accounts() if not a["is_paused"]]
         new_order = [acc["email"]] + [a["email"] for a in accounts if a["email"].lower() != acc["email"].lower()]
-        doc = self._read_accounts_doc()
-        agy_doc = doc.setdefault("providers", {}).setdefault("agy", {})
-        agy_doc.setdefault("drainOrder", {})["orderedIds"] = new_order
-        self._write_accounts_doc(doc)
-        total = len(new_order)
-        for idx, em in enumerate(new_order):
-            item = self._find_account(em)
-            if item and not item["is_paused"]:
-                try:
-                    mgmt.request("credentials_fields", "PATCH", {"name": item["file"], "priority": max(1, total - idx + 1)}, timeout=5)
-                except Exception:
-                    pass
-        self.invalidate_cache()
-        return 200, {"ok": True, "primary": acc["email"], "order": new_order}
+        return self.set_order(new_order)
 
     def set_account_enabled(self, email, enabled):
         acc = self._find_account(email)
@@ -265,147 +321,296 @@ class AntigravityProvider:
                 pass
         return auth_data.get("access_token")
 
+    def _probe_account_file(self, auth_file, include_models=False):
+        with open(auth_file, "r", encoding="utf-8") as f:
+            d = json.load(f)
+
+        token = self.ensure_fresh_token(auth_file, d)
+        email = d.get("email")
+        if not email and "id_token" in d:
+            try:
+                payload = json.loads(base64.b64decode(d["id_token"].split(".")[1] + "==").decode("utf-8"))
+                email = payload.get("email")
+            except Exception:
+                pass
+        if not email:
+            base = os.path.basename(auth_file)
+            if base.startswith("antigravity-") and base.endswith(".json"):
+                email = base[len("antigravity-"):-5]
+            else:
+                email = "dat.donghieu@gmail.com"
+
+        hints = d.get("antigravity_capability_hints", {}) if isinstance(d.get("antigravity_capability_hints"), dict) else {}
+        endpoint = hints.get("endpoint", "https://daily-cloudcode-pa.googleapis.com")
+        project = d.get("project_id") or hints.get("project_id", "default-cli-project")
+
+        req_headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "User-Agent": AGY_USER_AGENT,
+        }
+        body = json.dumps({"project": project} if project else {}).encode("utf-8")
+
+        def _fetch_endpoint(target):
+            url_target, headers = target
+            try:
+                req = urllib.request.Request(url_target, data=body, headers=headers)
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return json.loads(resp.read().decode("utf-8")), None
+            except urllib.error.HTTPError as e:
+                return None, f"HTTP {e.code}"
+            except Exception:
+                return None, "Lỗi kết nối"
+
+        hub_headers = dict(req_headers, **{"User-Agent": AGY_HUB_USER_AGENT})
+        targets = [
+            ("summary", (f"{endpoint}/v1internal:retrieveUserQuotaSummary", hub_headers)),
+            ("quota", (f"{endpoint}/v1internal:retrieveUserQuota", req_headers)),
+        ]
+        if include_models:
+            targets.append(("models", (f"{endpoint}/v1internal:fetchAvailableModels", req_headers)))
+        if "cloudcode-pa.googleapis.com" not in endpoint:
+            targets.append(("prod_summary", ("https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary", hub_headers)))
+
+        with ThreadPoolExecutor(max_workers=len(targets)) as executor:
+            raw_results = list(executor.map(lambda item: _fetch_endpoint(item[1]), targets))
+
+        by_name = {}
+        errors = []
+        for (name, _), (payload, err) in zip(targets, raw_results):
+            if payload is not None:
+                by_name[name] = payload
+            elif err:
+                errors.append(err)
+
+        summary_data = by_name.get("summary") or {}
+        quota_data = by_name.get("quota") or {}
+        raw_models = by_name.get("models") or {}
+        prod_summary = by_name.get("prod_summary") or {}
+
+        has_quota_resp = any(k in by_name for k in ("summary", "quota", "prod_summary"))
+        is_probe_error = not has_quota_resp
+        error_hint = errors[0] if is_probe_error and errors else ""
+
+        gemini_5h_rem = 100
+        gemini_5h_rel = ""
+        gemini_wk_rem = 100
+        gemini_wk_rel = ""
+        claude_5h_rem = 100
+        claude_5h_rel = "5h 0m"
+        claude_wk_rem = 100
+        claude_wk_rel = ""
+
+        all_groups = (summary_data.get("groups", []) or []) + (prod_summary.get("groups", []) or [])
+        folded = fold_quota(all_groups, quota_data.get("buckets", []))
+        gemini_5h_rem, gemini_5h_rel = folded["g5"] or (gemini_5h_rem, gemini_5h_rel)
+        gemini_wk_rem, gemini_wk_rel = folded["gw"] or (gemini_wk_rem, gemini_wk_rel)
+        claude_5h_rem, claude_5h_rel = folded["c5"] or (claude_5h_rem, claude_5h_rel)
+        claude_wk_rem, claude_wk_rel = folded["cw"] or (claude_wk_rem, claude_wk_rel)
+        claude_5h_rel = claude_5h_rel or "5h 0m"
+        if not gemini_5h_rel and not is_probe_error:
+            gemini_5h_rel = "5h 0m"
+
+        models_list = []
+        for m_id, m_data in raw_models.get("models", {}).items():
+            qi = m_data.get("quotaInfo")
+            if qi:
+                rem = qi.get("remainingFraction", 1.0)
+                used = int(round((1.0 - rem) * 100))
+                raw_reset = qi.get("resetTime", "")
+                models_list.append({
+                    "id": m_id,
+                    "name": m_data.get("displayName", m_id),
+                    "used": used,
+                    "remaining": int(round(rem * 100)),
+                    "reset": fmt_local_datetime(raw_reset),
+                    "reset_time": raw_reset,
+                })
+        models_list.sort(key=lambda x: x["id"])
+
+        raw_tier = (
+            summary_data.get("userTier")
+            or prod_summary.get("userTier")
+            or summary_data.get("tier")
+            or prod_summary.get("tier")
+            or d.get("subscription_tier")
+            or hints.get("tier")
+        )
+        tier = normalize_agy_tier(raw_tier)
+        is_available = (not is_probe_error) and (gemini_5h_rem > 0) and (gemini_wk_rem > 0)
+
+        return {
+            "email": email,
+            "project_id": project or "",
+            "tier": tier,
+            "quota_loaded": has_quota_resp,
+            "is_available": is_available,
+            "is_probe_error": is_probe_error,
+            "error_hint": error_hint,
+            "gemini_5h_remaining": gemini_5h_rem,
+            "gemini_5h_used": 100 - gemini_5h_rem,
+            "gemini_5h_reset": gemini_5h_rel,
+            "gemini_weekly_remaining": gemini_wk_rem,
+            "gemini_weekly_used": 100 - gemini_wk_rem,
+            "gemini_weekly_reset": gemini_wk_rel,
+            "claude_5h_remaining": claude_5h_rem,
+            "claude_5h_reset": claude_5h_rel,
+            "claude_weekly_remaining": claude_wk_rem,
+            "claude_weekly_reset": claude_wk_rel,
+            "models": models_list,
+        }
+
     def get_quota(self):
         now = time.time()
         if self._cache_data and (now - self._last_probe_time < AGY_CACHE_SEC):
             return self._cache_data
 
-        auth_file = self._resolve_active_auth_file()
-        if not os.path.exists(auth_file):
-            return None
-
-        try:
-            with open(auth_file, "r", encoding="utf-8") as f:
-                d = json.load(f)
-
-            token = self.ensure_fresh_token(auth_file, d)
-            
-            # Resolve email & project
-            email = d.get("email")
-            if not email and "id_token" in d:
-                try:
-                    payload = json.loads(base64.b64decode(d["id_token"].split(".")[1] + "==").decode("utf-8"))
-                    email = payload.get("email")
-                except Exception:
-                    pass
-            if not email:
-                email = "dat.donghieu@gmail.com"
-
-            hints = d.get("antigravity_capability_hints", {})
-            endpoint = hints.get("endpoint", "https://daily-cloudcode-pa.googleapis.com")
-            project = d.get("project_id") or hints.get("project_id", "default-cli-project")
-
-            req_headers = {
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-                "User-Agent": AGY_USER_AGENT
-            }
-            body = json.dumps({"project": project} if project else {}).encode("utf-8")
-
-            gemini_5h_rem = 100
-            gemini_5h_rel = ""
-            gemini_wk_rem = 100
-            gemini_wk_rel = ""
-            claude_5h_rem = 100
-            claude_5h_rel = "5h 0m"
-            claude_wk_rem = 100
-            claude_wk_rel = ""
-
-            def _fetch_endpoint(target):
-                url_target, headers = target
-                try:
-                    req = urllib.request.Request(url_target, data=body, headers=headers)
-                    with urllib.request.urlopen(req, timeout=5) as resp:
-                        return json.loads(resp.read().decode("utf-8"))
-                except Exception:
-                    return None
-
-            hub_headers = dict(req_headers, **{"User-Agent": AGY_HUB_USER_AGENT})
-            targets = [
-                (f"{endpoint}/v1internal:retrieveUserQuotaSummary", hub_headers),
-                (f"{endpoint}/v1internal:retrieveUserQuota", req_headers),
-                (f"{endpoint}/v1internal:fetchAvailableModels", req_headers),
-            ]
-            include_prod_summary = "cloudcode-pa.googleapis.com" not in endpoint
-            if include_prod_summary:
-                targets.append(("https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary", hub_headers))
-
-            from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(max_workers=4) as executor:
-                fetch_results = list(executor.map(_fetch_endpoint, targets))
-
-            summary_data = fetch_results[0] or {}
-            quota_data = fetch_results[1] or {}
-            raw_models = fetch_results[2] or {}
-            prod_summary = fetch_results[3] if include_prod_summary and len(fetch_results) > 3 and fetch_results[3] else {}
-
-            all_groups = (summary_data.get("groups", []) or []) + (prod_summary.get("groups", []) or [])
-            folded = fold_quota(all_groups, quota_data.get("buckets", []))
-            gemini_5h_rem, gemini_5h_rel = folded["g5"] or (gemini_5h_rem, gemini_5h_rel)
-            gemini_wk_rem, gemini_wk_rel = folded["gw"] or (gemini_wk_rem, gemini_wk_rel)
-            claude_5h_rem, claude_5h_rel = folded["c5"] or (claude_5h_rem, claude_5h_rel)
-            claude_wk_rem, claude_wk_rel = folded["cw"] or (claude_wk_rem, claude_wk_rel)
-            claude_5h_rel = claude_5h_rel or "5h 0m"
-
-            # 3. Detailed Models (fetchAvailableModels)
-            models_list = []
-            for m_id, m_data in raw_models.get("models", {}).items():
-                qi = m_data.get("quotaInfo")
-                if qi:
-                    rem = qi.get("remainingFraction", 1.0)
-                    used = int(round((1.0 - rem) * 100))
-                    raw_reset = qi.get("resetTime", "")
-                    models_list.append({
-                        "id": m_id,
-                        "name": m_data.get("displayName", m_id),
-                        "used": used,
-                        "remaining": int(round(rem * 100)),
-                        "reset": fmt_local_datetime(raw_reset),
-                        "reset_time": raw_reset
-                    })
-            models_list.sort(key=lambda x: x["id"])
-
-            if not gemini_5h_rel:
-                gemini_5h_rel = "5h 0m"
-
-            result = {
-                "email": email,
-                "project_id": project or "",
-                "tier": "Pro",
-                "gemini": {
-                    "group_title": "GEMINI MODELS",
-                    "group_subtitle": "Models in this group: Gemini Flash, Gemini Pro",
-                    "five_hour_remaining": gemini_5h_rem,
-                    "five_hour_refresh": gemini_5h_rel,
-                    "weekly_remaining": gemini_wk_rem,
-                    "weekly_refresh": gemini_wk_rel
-                },
-                "claude_gpt": {
-                    "group_title": "CLAUDE AND GPT MODELS",
-                    "group_subtitle": "Models in this group: Claude Opus, Claude Sonnet, GPT-OSS",
-                    "five_hour_text": "Quota available",
-                    "five_hour_remaining": claude_5h_rem,
-                    "five_hour_refresh": claude_5h_rel,
-                    "weekly_remaining": claude_wk_rem,
-                    "weekly_refresh": claude_wk_rel
-                },
-                "summary": {
-                    "gemini_5h": 100 - gemini_5h_rem,
-                    "gemini_5h_remaining": gemini_5h_rem,
-                    "gemini_5h_reset": gemini_5h_rel,
-                    "gemini_weekly": 100 - gemini_wk_rem,
-                    "gemini_weekly_remaining": gemini_wk_rem,
-                    "gemini_weekly_reset": gemini_wk_rel,
-                    "claude_used": 100 - claude_wk_rem,
-                    "claude_remaining": claude_wk_rem,
-                    "claude_reset": claude_wk_rel
-                },
-                "models": models_list,
-                "accounts": self.list_accounts(),
-            }
-
+        accounts = self.list_accounts()
+        if not accounts:
+            auth_file = get_agy_auth_file()
+            if not os.path.exists(auth_file):
+                return None
+            try:
+                probed = self._probe_account_file(auth_file, include_models=True)
+            except Exception:
+                return None
+            result = self._build_quota_response(probed, [])
             self._cache_data = result
             self._last_probe_time = now
             return result
-        except Exception as e:
-            return None
+
+        first_enabled_email = next(
+            (a["email"].lower() for a in accounts if not a["is_paused"] and not a["disabled"]),
+            None,
+        )
+        probe_targets = []
+        for acc in accounts:
+            if acc["is_paused"] or acc["disabled"]:
+                continue
+            path = os.path.join(AUTH_DIR, acc["file"])
+            if os.path.exists(path):
+                probe_targets.append((acc, path, acc["email"].lower() == first_enabled_email))
+
+        probed_by_email = {}
+        if probe_targets:
+            def _run_probe(item):
+                acc, path, include_models = item
+                try:
+                    return acc["email"].lower(), self._probe_account_file(path, include_models=include_models)
+                except Exception:
+                    return acc["email"].lower(), None
+
+            with ThreadPoolExecutor(max_workers=min(6, len(probe_targets))) as executor:
+                for key, data in executor.map(_run_probe, probe_targets):
+                    if data is not None:
+                        probed_by_email[key] = data
+
+        enriched_accounts = []
+        for idx, acc in enumerate(accounts):
+            key = acc["email"].lower()
+            p = probed_by_email.get(key)
+            if p is not None and not acc["is_paused"] and not acc["disabled"]:
+                enriched_accounts.append({
+                    **acc,
+                    "project_id": p["project_id"] or acc["project_id"],
+                    "priority": idx + 1,
+                    "tier": p["tier"],
+                    "quota_loaded": p["quota_loaded"],
+                    "is_available": p["is_available"],
+                    "is_probe_error": p["is_probe_error"],
+                    "error_hint": p["error_hint"],
+                    "gemini_5h_remaining": p["gemini_5h_remaining"],
+                    "gemini_5h_used": p["gemini_5h_used"],
+                    "gemini_5h_reset": p["gemini_5h_reset"],
+                    "gemini_weekly_remaining": p["gemini_weekly_remaining"],
+                    "gemini_weekly_used": p["gemini_weekly_used"],
+                    "gemini_weekly_reset": p["gemini_weekly_reset"],
+                })
+            else:
+                enriched_accounts.append({
+                    **acc,
+                    "priority": idx + 1,
+                    "tier": "Pro",
+                    "quota_loaded": False,
+                    "is_available": False,
+                    "is_probe_error": False,
+                    "error_hint": "",
+                    "gemini_5h_remaining": 0,
+                    "gemini_5h_used": 0,
+                    "gemini_5h_reset": "",
+                    "gemini_weekly_remaining": 0,
+                    "gemini_weekly_used": 0,
+                    "gemini_weekly_reset": "",
+                })
+
+        active_key = next(
+            (a["email"].lower() for a in enriched_accounts if not a["is_paused"] and not a["disabled"] and a["is_available"]),
+            None,
+        ) or first_enabled_email or enriched_accounts[0]["email"].lower()
+        active_probed = probed_by_email.get(active_key)
+        if active_probed is None:
+            fallback_acc = next((a for a in enriched_accounts if a["email"].lower() == active_key), enriched_accounts[0])
+            active_probed = {
+                "email": fallback_acc["email"],
+                "project_id": fallback_acc["project_id"],
+                "tier": fallback_acc["tier"],
+                "gemini_5h_remaining": 0,
+                "gemini_5h_reset": "",
+                "gemini_weekly_remaining": 0,
+                "gemini_weekly_reset": "",
+                "claude_5h_remaining": 0,
+                "claude_5h_reset": "",
+                "claude_weekly_remaining": 0,
+                "claude_weekly_reset": "",
+                "models": [],
+            }
+
+        result = self._build_quota_response(active_probed, enriched_accounts)
+        self._cache_data = result
+        self._last_probe_time = now
+        return result
+
+    def _build_quota_response(self, active, accounts):
+        g5_rem = active["gemini_5h_remaining"]
+        g5_rel = active["gemini_5h_reset"]
+        gw_rem = active["gemini_weekly_remaining"]
+        gw_rel = active["gemini_weekly_reset"]
+        c5_rem = active["claude_5h_remaining"]
+        c5_rel = active["claude_5h_reset"]
+        cw_rem = active["claude_weekly_remaining"]
+        cw_rel = active["claude_weekly_reset"]
+        return {
+            "email": active["email"],
+            "project_id": active["project_id"],
+            "tier": active["tier"],
+            "gemini": {
+                "group_title": "GEMINI MODELS",
+                "group_subtitle": "Models in this group: Gemini Flash, Gemini Pro",
+                "five_hour_remaining": g5_rem,
+                "five_hour_refresh": g5_rel,
+                "weekly_remaining": gw_rem,
+                "weekly_refresh": gw_rel,
+            },
+            "claude_gpt": {
+                "group_title": "CLAUDE AND GPT MODELS",
+                "group_subtitle": "Models in this group: Claude Opus, Claude Sonnet, GPT-OSS",
+                "five_hour_text": "Quota available",
+                "five_hour_remaining": c5_rem,
+                "five_hour_refresh": c5_rel,
+                "weekly_remaining": cw_rem,
+                "weekly_refresh": cw_rel,
+            },
+            "summary": {
+                "gemini_5h": 100 - g5_rem,
+                "gemini_5h_remaining": g5_rem,
+                "gemini_5h_reset": g5_rel,
+                "gemini_weekly": 100 - gw_rem,
+                "gemini_weekly_remaining": gw_rem,
+                "gemini_weekly_reset": gw_rel,
+                "claude_used": 100 - cw_rem,
+                "claude_remaining": cw_rem,
+                "claude_reset": cw_rel,
+            },
+            "models": active.get("models", []),
+            "accounts": accounts,
+        }

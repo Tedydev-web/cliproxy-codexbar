@@ -1,0 +1,144 @@
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+os.environ.setdefault("CLIPROXY_MANAGEMENT_SECRET", "test")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from core import mgmt  # noqa: E402
+from providers import antigravity  # noqa: E402
+
+
+class FakeResponse:
+    def __init__(self, payload):
+        self._raw = json.dumps(payload).encode("utf-8")
+
+    def read(self):
+        return self._raw
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class AntigravityMultiAccountTest(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.auth_dir = os.path.join(self.root, "auth")
+        os.makedirs(self.auth_dir)
+        self.accounts_file = os.path.join(self.root, "accounts.json")
+        self.addCleanup(shutil.rmtree, self.root, True)
+
+        self._write_auth("a@example.com", token="tok-a", project="proj-a")
+        self._write_auth("b@example.com", token="tok-b", project="proj-b")
+        self._write_auth("c@example.com", token="tok-c", project="proj-c", disabled=True)
+
+    def _write_auth(self, email, token, project, disabled=False):
+        path = os.path.join(self.auth_dir, f"antigravity-{email}.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({
+                "email": email,
+                "access_token": token,
+                "expired": "2099-01-01T00:00:00+00:00",
+                "project_id": project,
+                "disabled": disabled,
+            }, f)
+        return path
+
+    def test_set_order_persists_drain_order_and_file_priorities(self):
+        with mock.patch.object(antigravity, "CLIPROXY_HOME", self.root), \
+                mock.patch.object(antigravity, "AUTH_DIR", self.auth_dir), \
+                mock.patch.object(antigravity, "ACCOUNTS_FILE", self.accounts_file), \
+                mock.patch.object(mgmt, "request", return_value={"ok": True}) as mgmt_req:
+            provider = antigravity.AntigravityProvider()
+            status, res = provider.set_order(["b@example.com", "c@example.com", "a@example.com"])
+
+        self.assertEqual(status, 200)
+        self.assertEqual(res["order"], ["b@example.com", "c@example.com", "a@example.com"])
+        with open(self.accounts_file, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(
+            saved["providers"]["agy"]["drainOrder"]["orderedIds"],
+            ["b@example.com", "c@example.com", "a@example.com"],
+        )
+        with open(os.path.join(self.auth_dir, "antigravity-b@example.com.json"), "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["priority"], 4)
+        with open(os.path.join(self.auth_dir, "antigravity-a@example.com.json"), "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["priority"], 2)
+        self.assertEqual(mgmt_req.call_count, 3)
+
+        with mock.patch.object(antigravity, "CLIPROXY_HOME", self.root), \
+                mock.patch.object(antigravity, "AUTH_DIR", self.auth_dir), \
+                mock.patch.object(antigravity, "ACCOUNTS_FILE", self.accounts_file):
+            ordered = provider.list_accounts()
+        self.assertEqual([a["email"] for a in ordered], ["b@example.com", "c@example.com", "a@example.com"])
+
+    def test_get_quota_probes_all_enabled_accounts_and_skips_disabled(self):
+        seen_tokens = []
+
+        def fake_urlopen(req, timeout=5):
+            auth = req.headers.get("Authorization", "")
+            seen_tokens.append(auth)
+            url = req.full_url
+            if "tok-a" in auth:
+                if "retrieveUserQuotaSummary" in url:
+                    return FakeResponse({
+                        "userTier": "PRO",
+                        "groups": [
+                            {"displayName": "Gemini", "buckets": [
+                                {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.0, "resetTime": "2099-01-01T05:00:00Z"},
+                                {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.30, "resetTime": "2099-01-05T00:00:00Z"},
+                            ]},
+                        ],
+                    })
+                return FakeResponse({"buckets": [], "models": {}})
+            if "tok-b" in auth:
+                if "retrieveUserQuotaSummary" in url:
+                    return FakeResponse({
+                        "userTier": "ULTRA",
+                        "groups": [
+                            {"displayName": "Gemini", "buckets": [
+                                {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.85, "resetTime": "2099-01-01T04:00:00Z"},
+                                {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.62, "resetTime": "2099-01-06T00:00:00Z"},
+                            ]},
+                        ],
+                    })
+                return FakeResponse({"buckets": [], "models": {}})
+            raise AssertionError(f"unexpected token probed: {auth}")
+
+        with mock.patch.object(antigravity, "CLIPROXY_HOME", self.root), \
+                mock.patch.object(antigravity, "AUTH_DIR", self.auth_dir), \
+                mock.patch.object(antigravity, "ACCOUNTS_FILE", self.accounts_file), \
+                mock.patch.object(antigravity.urllib.request, "urlopen", side_effect=fake_urlopen):
+            provider = antigravity.AntigravityProvider()
+            res = provider.get_quota()
+
+        self.assertFalse(any("tok-c" in t for t in seen_tokens))
+        self.assertEqual(res["email"], "b@example.com")
+        self.assertEqual(res["tier"], "Ultra")
+        self.assertEqual(res["gemini"]["five_hour_remaining"], 85)
+        self.assertEqual(res["gemini"]["weekly_remaining"], 62)
+
+        by_email = {a["email"]: a for a in res["accounts"]}
+        self.assertEqual(by_email["a@example.com"]["gemini_5h_used"], 100)
+        self.assertFalse(by_email["a@example.com"]["is_available"])
+        self.assertTrue(by_email["a@example.com"]["quota_loaded"])
+
+        self.assertEqual(by_email["b@example.com"]["gemini_5h_used"], 15)
+        self.assertEqual(by_email["b@example.com"]["gemini_weekly_used"], 38)
+        self.assertEqual(by_email["b@example.com"]["tier"], "Ultra")
+        self.assertTrue(by_email["b@example.com"]["is_available"])
+
+        self.assertTrue(by_email["c@example.com"]["disabled"])
+        self.assertFalse(by_email["c@example.com"]["quota_loaded"])
+        self.assertFalse(by_email["c@example.com"]["is_available"])
+
+
+if __name__ == "__main__":
+    unittest.main()

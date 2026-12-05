@@ -294,6 +294,25 @@ struct AgyAccountItem: Identifiable {
     let projectId: String
     let disabled: Bool
     let isPaused: Bool
+    var tier: String = "Pro"
+    var quotaLoaded: Bool = false
+    var isAvailable: Bool = true
+    var isProbeError: Bool = false
+    var errorHint: String = ""
+    var gemini5hRemaining: Int = 100
+    var gemini5hUsed: Int = 0
+    var gemini5hReset: String = ""
+    var geminiWeeklyRemaining: Int = 100
+    var geminiWeeklyUsed: Int = 0
+    var geminiWeeklyReset: String = ""
+
+    func quotaCells(isUsedMode: Bool) -> [QuotaCell] {
+        guard !isPaused && !disabled && quotaLoaded else { return [] }
+        return [
+            QuotaCell.make(label: "5h", used: gemini5hUsed, remaining: gemini5hRemaining, reset: gemini5hReset, emptyReset: "Chưa bắt đầu", isUsedMode: isUsedMode),
+            QuotaCell.make(label: "Tuần", used: geminiWeeklyUsed, remaining: geminiWeeklyRemaining, reset: geminiWeeklyReset, emptyReset: "Chưa có mốc", isUsedMode: isUsedMode)
+        ]
+    }
 }
 
 struct RouteRow: Identifiable {
@@ -309,6 +328,7 @@ struct RouteRow: Identifiable {
     var statusText: String? = nil
     var title: String? = nil
     var badge: String? = nil
+    var accentTint: Color = Color(red: 218/255, green: 119/255, blue: 86/255)
 }
 
 struct CompactAccountRowView: View {
@@ -333,6 +353,7 @@ struct CompactAccountRowView: View {
     var statusText: String? = nil
     var title: String? = nil
     var badge: String? = nil
+    var accentTint: Color = Color(red: 218/255, green: 119/255, blue: 86/255)
 
     @State private var isHovered: Bool = false
 
@@ -351,7 +372,7 @@ struct CompactAccountRowView: View {
                 Toggle("", isOn: Binding(get: { !self.isDisabled }, set: { _ in onToggleEnabled() }))
                     .toggleStyle(.switch)
                     .labelsHidden()
-                    .tint(Color(red: 218/255, green: 119/255, blue: 86/255))
+                    .tint(self.accentTint)
                     .scaleEffect(0.65)
                     .frame(width: 30, height: 18)
                     .help(self.isDisabled ? "Đang tắt · bật để dùng lại" : "Đang bật · tắt để tạm ngưng")
@@ -462,7 +483,7 @@ struct CompactAccountRowView: View {
                     }
                     
                     if !self.cells.isEmpty {
-                        QuotaCellsView(cells: self.cells)
+                        QuotaCellsView(cells: self.cells, brand: self.accentTint)
                             .padding(.top, 3)
                     } else {
                         Text(self.subDetails)
@@ -592,7 +613,7 @@ struct QuotaCell: Identifiable {
 
 struct QuotaCellsView: View {
     let cells: [QuotaCell]
-    private let brand = Color(red: 218/255, green: 119/255, blue: 86/255)
+    var brand: Color = Color(red: 218/255, green: 119/255, blue: 86/255)
 
     var body: some View {
         HStack(alignment: .top, spacing: 14) {
@@ -1019,11 +1040,13 @@ struct AntigravityFullCardView: View {
             
             Divider()
             
-            // 3. Connected Accounts (Multi-account + Add / Re-OAuth)
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 4) {
+                let agyBrand = Color(red: 0/255, green: 195/255, blue: 137/255)
+                let isUsedMode = self.state.quotaDisplayMode == "used"
+
                 HStack {
-                    Text("Tài khoản kết nối")
-                        .font(.caption)
+                    Text("Thứ tự sử dụng")
+                        .font(.footnote)
                         .fontWeight(.semibold)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -1032,27 +1055,58 @@ struct AntigravityFullCardView: View {
                             .font(.caption)
                     }
                     .buttonStyle(.plain)
-                    .foregroundStyle(Color(red: 0/255, green: 195/255, blue: 137/255))
+                    .foregroundStyle(agyBrand)
                 }
 
                 let agyList: [AgyAccountItem] = self.state.agyAccounts.isEmpty
-                    ? [AgyAccountItem(email: self.state.agyEmail, file: "", projectId: self.state.agyProject, disabled: false, isPaused: false)]
+                    ? [AgyAccountItem(
+                        email: self.state.agyEmail,
+                        file: "",
+                        projectId: self.state.agyProject,
+                        disabled: false,
+                        isPaused: false,
+                        tier: self.state.agyTier,
+                        quotaLoaded: true,
+                        isAvailable: self.state.agyGemini5hRemaining > 0 && self.state.agyGeminiWeeklyRemaining > 0,
+                        gemini5hRemaining: self.state.agyGemini5hRemaining,
+                        gemini5hUsed: max(0, 100 - self.state.agyGemini5hRemaining),
+                        gemini5hReset: self.state.agyGemini5hRefresh,
+                        geminiWeeklyRemaining: self.state.agyGeminiWeeklyRemaining,
+                        geminiWeeklyUsed: max(0, 100 - self.state.agyGeminiWeeklyRemaining),
+                        geminiWeeklyReset: self.state.agyGeminiWeeklyRefresh
+                    )]
                     : self.state.agyAccounts
+                let activeEmail = (agyList.first { !$0.isPaused && !$0.disabled && $0.isAvailable }
+                    ?? agyList.first { !$0.isPaused && !$0.disabled })?.email ?? self.state.agyEmail
 
                 ForEach(Array(agyList.enumerated()), id: \.element.id) { idx, acc in
+                    let isCur = acc.email.lowercased() == activeEmail.lowercased()
+                    let isRowAvailable = !acc.isPaused && !acc.disabled && acc.isAvailable
+                    let rowSubDetails: String = {
+                        if acc.isPaused { return "Đã cách ly · bấm chuột phải để đăng nhập lại" }
+                        if acc.disabled { return "Đang tắt" }
+                        if acc.isProbeError {
+                            return acc.errorHint.isEmpty ? "Không đọc được quota Gemini" : "Lỗi kiểm tra: \(acc.errorHint)"
+                        }
+                        return "Google CloudCode · Project: \(acc.projectId.isEmpty ? self.state.agyProject : acc.projectId)"
+                    }()
+                    let rowStatusText: String? = isRowAvailable ? (isCur ? "Đang dùng" : "Sẵn sàng") : nil
+                    let rowUnavailableLabel = acc.isPaused ? "Cách ly" : (acc.disabled ? "Đang tắt" : "Hết hạn")
+
                     CompactAccountRowView(
                         email: acc.email,
                         index: idx,
                         totalCount: agyList.count,
-                        subDetails: acc.isPaused ? "Đã cách ly · bấm chuột phải để đăng nhập lại" : "Google CloudCode · Project: \(acc.projectId.isEmpty ? self.state.agyProject : acc.projectId)",
-                        isAvailable: !acc.isPaused && !acc.disabled,
-                        isCurrent: acc.email.lowercased() == self.state.agyEmail.lowercased(),
-                        isProbeError: false,
+                        subDetails: rowSubDetails,
+                        cells: acc.quotaCells(isUsedMode: isUsedMode),
+                        isAvailable: isRowAvailable,
+                        isCurrent: isCur,
+                        isProbeError: acc.isProbeError,
                         isDisabled: acc.disabled,
-                        onMoveUp: nil,
-                        onMoveDown: nil,
+                        onMoveUp: { self.state.moveAgyAccount(fromIndex: idx, toIndex: idx - 1) },
+                        onMoveDown: { self.state.moveAgyAccount(fromIndex: idx, toIndex: idx + 1) },
                         onSwitch: {
-                            if agyList.count > 1 && !acc.isPaused && !acc.disabled && acc.email.lowercased() != self.state.agyEmail.lowercased() {
+                            if agyList.count > 1 && !acc.isPaused && !acc.disabled && !isCur {
                                 AppDelegate.shared?.confirmAgySwitch(to: acc.email)
                             } else {
                                 AppDelegate.shared?.openAccountAuth(provider: .antigravity, email: acc.email, initialTab: .oauth, projectId: acc.projectId)
@@ -1062,8 +1116,10 @@ struct AntigravityFullCardView: View {
                         onReauthOAuth: { AppDelegate.shared?.openAccountAuth(provider: .antigravity, email: acc.email, initialTab: .oauth, projectId: acc.projectId) },
                         extraMenuTitle: acc.isPaused ? nil : "Sửa GCP Project ID…",
                         onExtraMenu: acc.isPaused ? nil : { AppDelegate.shared?.openAccountAuth(provider: .antigravity, email: acc.email, initialTab: .projectId, projectId: acc.projectId) },
-                        unavailableLabel: acc.isPaused ? "Cách ly" : "Đang tắt",
-                        statusText: acc.isPaused ? nil : (acc.email.lowercased() == self.state.agyEmail.lowercased() ? "Đang dùng" : "Sẵn sàng")
+                        unavailableLabel: rowUnavailableLabel,
+                        statusText: rowStatusText,
+                        badge: acc.tier,
+                        accentTint: agyBrand
                     )
                 }
             }
@@ -1657,6 +1713,46 @@ class QuotaState: ObservableObject {
         }.resume()
     }
 
+    func moveAgyAccount(fromIndex: Int, toIndex: Int) {
+        guard fromIndex >= 0, fromIndex < agyAccounts.count,
+              toIndex >= 0, toIndex < agyAccounts.count,
+              fromIndex != toIndex else { return }
+        var accounts = agyAccounts
+        let moved = accounts.remove(at: fromIndex)
+        accounts.insert(moved, at: toIndex)
+        self.agyAccounts = accounts
+        if let top = accounts.first(where: { !$0.isPaused && !$0.disabled && $0.isAvailable })
+            ?? accounts.first(where: { !$0.isPaused && !$0.disabled }) {
+            self.agyEmail = top.email
+            self.agyTier = top.tier
+            if !top.projectId.isEmpty { self.agyProject = top.projectId }
+            if top.quotaLoaded {
+                self.agyGemini5hRemaining = top.gemini5hRemaining
+                self.agyGemini5hRefresh = top.gemini5hReset
+                self.agyGeminiWeeklyRemaining = top.geminiWeeklyRemaining
+                self.agyGeminiWeeklyRefresh = top.geminiWeeklyReset
+                self.geminiUsed = top.gemini5hUsed
+                self.geminiReset = top.gemini5hReset
+            }
+            self.onUpdate?()
+        }
+        self.saveAgyOrder()
+    }
+
+    func saveAgyOrder() {
+        let newOrder = self.agyAccounts.filter { !$0.isPaused }.map { $0.email }
+        guard !newOrder.isEmpty, let url = URL(string: "\(self.baseUrl)/v1/agy-set-order") else { return }
+        var req = authedRequest(url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["order": newOrder])
+        URLSession.shared.dataTask(with: req) { _, _, _ in
+            DispatchQueue.main.async {
+                self.fetchData()
+            }
+        }.resume()
+    }
+
     func setAgyPrimary(email: String, onError: @escaping (String) -> Void) {
         guard let url = URL(string: "\(self.baseUrl)/v1/agy-set-priority") else { return }
         var req = authedRequest(url)
@@ -1705,12 +1801,25 @@ class QuotaState: ObservableObject {
                     if let accArr = json["accounts"] as? [[String: Any]] {
                         self.agyAccounts = accArr.compactMap { a in
                             guard let em = a["email"] as? String, !em.isEmpty else { return nil }
+                            let g5Rem = a["gemini_5h_remaining"] as? Int ?? 100
+                            let gWkRem = a["gemini_weekly_remaining"] as? Int ?? 100
                             return AgyAccountItem(
                                 email: em,
                                 file: a["file"] as? String ?? "",
                                 projectId: a["project_id"] as? String ?? "",
                                 disabled: a["disabled"] as? Bool ?? false,
-                                isPaused: a["is_paused"] as? Bool ?? false
+                                isPaused: a["is_paused"] as? Bool ?? false,
+                                tier: a["tier"] as? String ?? "Pro",
+                                quotaLoaded: a["quota_loaded"] as? Bool ?? false,
+                                isAvailable: a["is_available"] as? Bool ?? true,
+                                isProbeError: a["is_probe_error"] as? Bool ?? false,
+                                errorHint: a["error_hint"] as? String ?? "",
+                                gemini5hRemaining: g5Rem,
+                                gemini5hUsed: a["gemini_5h_used"] as? Int ?? max(0, 100 - g5Rem),
+                                gemini5hReset: a["gemini_5h_reset"] as? String ?? "",
+                                geminiWeeklyRemaining: gWkRem,
+                                geminiWeeklyUsed: a["gemini_weekly_used"] as? Int ?? max(0, 100 - gWkRem),
+                                geminiWeeklyReset: a["gemini_weekly_reset"] as? String ?? ""
                             )
                         }
                     }
@@ -2383,7 +2492,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let agyHosting = MenuHostingView(rootView: AntigravityFullCardView(state: state))
         self.agyHostingView = agyHosting
         let agyHeight = agyHosting.fittingSize.height
-        let finalAgyH = (agyHeight > 100 && agyHeight < 900) ? agyHeight : 430
+        let finalAgyH = (agyHeight > 100 && agyHeight < 1200) ? agyHeight : 540
         agyHosting.frame = NSRect(x: 0, y: 0, width: 365, height: finalAgyH)
         agyMenuItem.view = agyHosting
         agyMenu.addItem(agyMenuItem)
