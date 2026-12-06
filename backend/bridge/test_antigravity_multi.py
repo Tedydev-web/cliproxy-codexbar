@@ -196,6 +196,48 @@ class AntigravityMultiAccountTest(unittest.TestCase):
         self.assertEqual(by_email["a@example.com"]["tier"], "Ultra")
         self.assertEqual(by_email["b@example.com"]["tier"], "Ultra")
 
+    def test_pro_plus_badge_when_carbon_or_neon_available_and_plain_pro_for_hydrogen_only(self):
+        with open(os.path.join(self.auth_dir, "antigravity-a@example.com.json"), "r+", encoding="utf-8") as f:
+            d = json.load(f)
+            d["paid_tier"] = "g1-pro-tier"
+            d["antigravity_capability_hints"] = {
+                "modelThinkingLevels": {
+                    "gemini-4-carbon-high": "high",
+                    "gemini-4-neon-xhigh": "xhigh",
+                    "gemini-4-hydrogen-high": "high",
+                }
+            }
+            f.seek(0)
+            json.dump(d, f)
+            f.truncate()
+
+        with open(os.path.join(self.auth_dir, "antigravity-b@example.com.json"), "r+", encoding="utf-8") as f:
+            d = json.load(f)
+            d["paid_tier"] = "g1-pro-tier"
+            d["antigravity_capability_hints"] = {
+                "modelThinkingLevels": {
+                    "gemini-4-hydrogen-high": "high",
+                    "gemini-3-flash": "high",
+                }
+            }
+            f.seek(0)
+            json.dump(d, f)
+            f.truncate()
+
+        with mock.patch.object(antigravity, "CLIPROXY_HOME", self.root), \
+                mock.patch.object(antigravity, "AUTH_DIR", self.auth_dir), \
+                mock.patch.object(antigravity, "ACCOUNTS_FILE", self.accounts_file), \
+                mock.patch.object(antigravity.urllib.request, "urlopen", return_value=FakeResponse({"groups": [], "buckets": [], "models": {}})):
+            provider = antigravity.AntigravityProvider()
+            res = provider.get_quota()
+
+        by_email = {a["email"]: a for a in res["accounts"]}
+        self.assertEqual(res["tier"], "Pro+")
+        self.assertEqual(by_email["a@example.com"]["tier"], "Pro+")
+        self.assertEqual(by_email["a@example.com"]["model_tags"], ["Neon", "Carbon", "Hydrogen"])
+        self.assertEqual(by_email["b@example.com"]["tier"], "Pro")
+        self.assertEqual(by_email["b@example.com"]["model_tags"], ["Hydrogen"])
+
 
 if __name__ == "__main__":
     unittest.main()

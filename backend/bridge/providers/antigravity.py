@@ -57,6 +57,52 @@ def _tier_from_auth_dict(d):
     return ""
 
 
+def _model_capabilities(d, raw_models=None):
+    ids = set()
+    if isinstance(d, dict):
+        hints = d.get("antigravity_capability_hints")
+        if isinstance(hints, dict):
+            mtl = hints.get("modelThinkingLevels")
+            if isinstance(mtl, dict):
+                ids.update(str(k).lower() for k in mtl.keys())
+            atm = hints.get("adaptiveThinkingModelIds")
+            if isinstance(atm, list):
+                ids.update(str(k).lower() for k in atm)
+            tmi = hints.get("tieredModelIds")
+            if isinstance(tmi, dict):
+                for vals in tmi.values():
+                    if isinstance(vals, list):
+                        ids.update(str(k).lower() for k in vals)
+    if isinstance(raw_models, dict):
+        models = raw_models.get("models")
+        if isinstance(models, dict):
+            ids.update(str(k).lower() for k in models.keys())
+    has_neon = any("neon" in m for m in ids)
+    has_carbon = any("carbon" in m for m in ids)
+    has_hydrogen = any("hydrogen" in m for m in ids)
+    tags = []
+    if has_neon:
+        tags.append("Neon")
+    if has_carbon:
+        tags.append("Carbon")
+    if has_hydrogen:
+        tags.append("Hydrogen")
+    return {
+        "has_neon": has_neon,
+        "has_carbon": has_carbon,
+        "has_hydrogen": has_hydrogen,
+        "model_tags": tags,
+        "model_ids": sorted(ids),
+    }
+
+
+def format_agy_tier(raw, caps=None):
+    base = normalize_agy_tier(raw)
+    if base == "Pro" and isinstance(caps, dict) and (caps.get("has_carbon") or caps.get("has_neon")):
+        return "Pro+"
+    return base
+
+
 def _format_http_error(err):
     code = getattr(err, "code", 0)
     raw = ""
@@ -181,11 +227,16 @@ class AntigravityProvider:
                     continue
                 seen.add(key)
                 hints = d.get("antigravity_capability_hints", {}) if isinstance(d, dict) else {}
+                caps = _model_capabilities(d)
                 out.append({
                     "email": email,
                     "file": fn,
                     "project_id": (d.get("project_id") or hints.get("project_id") or "") if isinstance(d, dict) else "",
-                    "tier": normalize_agy_tier(_tier_from_auth_dict(d)),
+                    "tier": format_agy_tier(_tier_from_auth_dict(d), caps),
+                    "has_neon": caps["has_neon"],
+                    "has_carbon": caps["has_carbon"],
+                    "has_hydrogen": caps["has_hydrogen"],
+                    "model_tags": caps["model_tags"],
                     "disabled": bool(d.get("disabled")) if isinstance(d, dict) else False,
                     "is_paused": is_paused,
                     "expired": str(d.get("expired") or "") if isinstance(d, dict) else "",
@@ -512,6 +563,7 @@ class AntigravityProvider:
                 })
         models_list.sort(key=lambda x: x["id"])
 
+        caps = _model_capabilities(d, raw_models)
         raw_tier = (
             _tier_text(d.get("paid_tier"))
             or _tier_text(hints.get("paid_tier"))
@@ -527,13 +579,17 @@ class AntigravityProvider:
             or _tier_text(hints.get("current_tier"))
             or _tier_text(hints.get("tier"))
         )
-        tier = normalize_agy_tier(raw_tier)
+        tier = format_agy_tier(raw_tier, caps)
         is_available = (not is_probe_error) and (gemini_5h_rem > 0) and (gemini_wk_rem > 0)
 
         return {
             "email": email,
             "project_id": project or "",
             "tier": tier,
+            "has_neon": caps["has_neon"],
+            "has_carbon": caps["has_carbon"],
+            "has_hydrogen": caps["has_hydrogen"],
+            "model_tags": caps["model_tags"],
             "quota_loaded": has_quota_resp,
             "is_available": is_available,
             "is_probe_error": is_probe_error,
@@ -606,6 +662,10 @@ class AntigravityProvider:
                     "project_id": p["project_id"] or acc["project_id"],
                     "priority": idx + 1,
                     "tier": p["tier"],
+                    "has_neon": p["has_neon"],
+                    "has_carbon": p["has_carbon"],
+                    "has_hydrogen": p["has_hydrogen"],
+                    "model_tags": p["model_tags"],
                     "quota_loaded": p["quota_loaded"],
                     "is_available": p["is_available"],
                     "is_probe_error": p["is_probe_error"],

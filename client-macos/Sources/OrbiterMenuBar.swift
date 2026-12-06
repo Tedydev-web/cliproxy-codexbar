@@ -295,6 +295,7 @@ struct AgyAccountItem: Identifiable {
     let disabled: Bool
     let isPaused: Bool
     var tier: String = "Pro"
+    var modelTags: [String] = []
     var quotaLoaded: Bool = false
     var isAvailable: Bool = true
     var isProbeError: Bool = false
@@ -329,6 +330,7 @@ struct RouteRow: Identifiable {
     var statusText: String? = nil
     var title: String? = nil
     var badge: String? = nil
+    var helpText: String? = nil
     var accentTint: Color = Color(red: 218/255, green: 119/255, blue: 86/255)
 }
 
@@ -355,6 +357,7 @@ struct CompactAccountRowView: View {
     var statusText: String? = nil
     var title: String? = nil
     var badge: String? = nil
+    var helpText: String? = nil
     var accentTint: Color = Color(red: 218/255, green: 119/255, blue: 86/255)
 
     @State private var isHovered: Bool = false
@@ -367,7 +370,7 @@ struct CompactAccountRowView: View {
     var body: some View {
         HStack(alignment: .center, spacing: 6) {
             rowContent
-                .help(self.email)
+                .help(self.helpText ?? self.email)
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel("\(self.title ?? Self.shortIdentity(self.email)) \(self.badge ?? ""), \(self.statusText ?? (self.isAvailable ? "" : self.unavailableLabel)), \(self.cells.isEmpty ? self.subDetails : self.cells.map { "\($0.label) \($0.value), \($0.recovery)" }.joined(separator: "; "))")
             if let onToggleEnabled = onToggleEnabled {
@@ -1130,6 +1133,7 @@ struct AntigravityFullCardView: View {
                         probeErrorLabel: rowProbeErrorLabel,
                         statusText: rowStatusText,
                         badge: acc.tier,
+                        helpText: acc.modelTags.isEmpty ? acc.email : "\(acc.email) · Models: \(acc.modelTags.joined(separator: ", "))",
                         accentTint: agyBrand
                     )
                 }
@@ -1821,6 +1825,7 @@ class QuotaState: ObservableObject {
                                 disabled: a["disabled"] as? Bool ?? false,
                                 isPaused: a["is_paused"] as? Bool ?? false,
                                 tier: a["tier"] as? String ?? "Pro",
+                                modelTags: a["model_tags"] as? [String] ?? [],
                                 quotaLoaded: a["quota_loaded"] as? Bool ?? false,
                                 isAvailable: a["is_available"] as? Bool ?? true,
                                 isProbeError: a["is_probe_error"] as? Bool ?? false,
