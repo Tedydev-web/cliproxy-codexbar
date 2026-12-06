@@ -325,6 +325,7 @@ struct RouteRow: Identifiable {
     var isPaused: Bool = false
     var isConsole: Bool = false
     var unavailableLabel: String = "Hết hạn"
+    var probeErrorLabel: String = "429"
     var statusText: String? = nil
     var title: String? = nil
     var badge: String? = nil
@@ -350,6 +351,7 @@ struct CompactAccountRowView: View {
     var extraMenuTitle: String? = nil
     var onExtraMenu: (() -> Void)? = nil
     var unavailableLabel: String = "Hết hạn"
+    var probeErrorLabel: String = "429"
     var statusText: String? = nil
     var title: String? = nil
     var badge: String? = nil
@@ -467,7 +469,7 @@ struct CompactAccountRowView: View {
                             HStack(spacing: 2) {
                                 Image(systemName: "exclamationmark.triangle.fill")
                                     .font(.system(size: 8))
-                                Text("429")
+                                Text(self.probeErrorLabel)
                                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                             }
                             .foregroundStyle(Color(nsColor: .systemOrange))
@@ -1092,6 +1094,14 @@ struct AntigravityFullCardView: View {
                     }()
                     let rowStatusText: String? = isRowAvailable ? (isCur ? "Đang dùng" : "Sẵn sàng") : nil
                     let rowUnavailableLabel = acc.isPaused ? "Cách ly" : (acc.disabled ? "Đang tắt" : "Hết hạn")
+                    let rowProbeErrorLabel: String = {
+                        let h = acc.errorHint
+                        if h.contains("403") { return "403" }
+                        if h.contains("401") { return "401" }
+                        if h.contains("429") { return "429" }
+                        if h.contains("500") || h.contains("502") || h.contains("503") { return "5xx" }
+                        return "Lỗi"
+                    }()
 
                     CompactAccountRowView(
                         email: acc.email,
@@ -1117,6 +1127,7 @@ struct AntigravityFullCardView: View {
                         extraMenuTitle: acc.isPaused ? nil : "Sửa GCP Project ID…",
                         onExtraMenu: acc.isPaused ? nil : { AppDelegate.shared?.openAccountAuth(provider: .antigravity, email: acc.email, initialTab: .projectId, projectId: acc.projectId) },
                         unavailableLabel: rowUnavailableLabel,
+                        probeErrorLabel: rowProbeErrorLabel,
                         statusText: rowStatusText,
                         badge: acc.tier,
                         accentTint: agyBrand

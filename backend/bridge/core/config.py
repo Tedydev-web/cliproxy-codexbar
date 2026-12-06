@@ -45,7 +45,7 @@ HEADER_PROBE_SEC = 300          # 5m minimum gap between 1-token header probes p
 OAUTH_RT_LIFETIME_DAYS = 28
 AGY_CACHE_SEC = 60
 PROBE_STAGGER_SEC = 0.35        # Delay between sequential probes
-PROBE_USER_AGENT = "claude-cli/2.1.296 (external, cli)"
+PROBE_USER_AGENT = "claude-cli/2.1.321 (external, cli)"
 AGY_USER_AGENT = "antigravity/cli/1.0.13 (aidev_client; os_type=darwin; arch=arm64)"
-AGY_HUB_USER_AGENT = "antigravity/hub/2.23.0 darwin/arm64"
+AGY_HUB_USER_AGENT = "antigravity/hub/2.38.0 darwin/arm64"
 

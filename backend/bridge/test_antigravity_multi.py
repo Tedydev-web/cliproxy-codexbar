@@ -139,6 +139,35 @@ class AntigravityMultiAccountTest(unittest.TestCase):
         self.assertFalse(by_email["c@example.com"]["quota_loaded"])
         self.assertFalse(by_email["c@example.com"]["is_available"])
 
+    def test_probe_http_403_extracts_google_reason_and_message(self):
+        import io
+        import urllib.error
+
+        err_body = json.dumps({
+            "error": {
+                "code": 403,
+                "message": "Verify your account to continue.",
+                "status": "PERMISSION_DENIED",
+                "details": [{"reason": "VALIDATION_REQUIRED"}],
+            }
+        }).encode("utf-8")
+
+        def fail_403(req, timeout=5):
+            raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(err_body))
+
+        with mock.patch.object(antigravity, "CLIPROXY_HOME", self.root), \
+                mock.patch.object(antigravity, "AUTH_DIR", self.auth_dir), \
+                mock.patch.object(antigravity, "ACCOUNTS_FILE", self.accounts_file), \
+                mock.patch.object(antigravity.urllib.request, "urlopen", side_effect=fail_403):
+            provider = antigravity.AntigravityProvider()
+            res = provider.get_quota()
+
+        by_email = {a["email"]: a for a in res["accounts"]}
+        self.assertTrue(by_email["a@example.com"]["is_probe_error"])
+        self.assertIn("HTTP 403", by_email["a@example.com"]["error_hint"])
+        self.assertIn("VALIDATION_REQUIRED", by_email["a@example.com"]["error_hint"])
+        self.assertIn("Verify your account", by_email["a@example.com"]["error_hint"])
+
 
 if __name__ == "__main__":
     unittest.main()

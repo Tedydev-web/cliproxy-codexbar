@@ -5,6 +5,7 @@ Handles Google CloudCode quota summary and available models endpoints.
 
 import os
 import json
+import sys
 import time
 import datetime
 import urllib.request
@@ -18,6 +19,38 @@ from core.config import ACCOUNTS_FILE, AUTH_DIR, CLIPROXY_HOME, get_agy_auth_fil
 from core.utils import fmt_relative_reset_from_iso, fmt_local_datetime, parse_iso_datetime
 
 WEEKLY_HORIZON_HOURS = 36
+
+
+def _format_http_error(err):
+    code = getattr(err, "code", 0)
+    raw = ""
+    try:
+        raw = err.read().decode("utf-8", "replace")
+    except Exception:
+        pass
+    reason = ""
+    message = ""
+    try:
+        parsed = json.loads(raw) if raw else {}
+        eobj = parsed.get("error") if isinstance(parsed, dict) else {}
+        if isinstance(eobj, dict):
+            message = str(eobj.get("message") or "").strip()
+            for det in eobj.get("details") or []:
+                if isinstance(det, dict) and det.get("reason"):
+                    reason = str(det["reason"]).strip()
+                    break
+            if not reason and eobj.get("status"):
+                reason = str(eobj["status"]).strip()
+    except Exception:
+        pass
+    short_msg = message.splitlines()[0][:120] if message else ""
+    if reason and short_msg and reason.lower() not in short_msg.lower():
+        return f"HTTP {code} · {reason}: {short_msg}"
+    if reason:
+        return f"HTTP {code} · {reason}"
+    if short_msg:
+        return f"HTTP {code}: {short_msg}"
+    return f"HTTP {code}"
 
 
 def normalize_agy_tier(raw):
@@ -358,8 +391,13 @@ class AntigravityProvider:
                 with urllib.request.urlopen(req, timeout=5) as resp:
                     return json.loads(resp.read().decode("utf-8")), None
             except urllib.error.HTTPError as e:
-                return None, f"HTTP {e.code}"
-            except Exception:
+                detail = _format_http_error(e)
+                ep_name = url_target.rsplit("/", 1)[-1]
+                sys.stderr.write(f"[antigravity] probe {email} ({ep_name}) -> {detail}\n")
+                return None, detail
+            except Exception as e:
+                ep_name = url_target.rsplit("/", 1)[-1]
+                sys.stderr.write(f"[antigravity] probe {email} ({ep_name}) -> {type(e).__name__}\n")
                 return None, "Lỗi kết nối"
 
         hub_headers = dict(req_headers, **{"User-Agent": AGY_HUB_USER_AGENT})
