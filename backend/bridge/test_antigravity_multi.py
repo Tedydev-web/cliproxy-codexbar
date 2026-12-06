@@ -168,6 +168,34 @@ class AntigravityMultiAccountTest(unittest.TestCase):
         self.assertIn("VALIDATION_REQUIRED", by_email["a@example.com"]["error_hint"])
         self.assertIn("Verify your account", by_email["a@example.com"]["error_hint"])
 
+    def test_paid_tier_from_auth_file_overrides_current_tier_and_falls_back_to_load_code_assist(self):
+        with open(os.path.join(self.auth_dir, "antigravity-a@example.com.json"), "r+", encoding="utf-8") as f:
+            d = json.load(f)
+            d["current_tier"] = "free-tier"
+            d["paid_tier"] = "g1-ultra-tier"
+            f.seek(0)
+            json.dump(d, f)
+            f.truncate()
+
+        def fake_urlopen(req, timeout=5):
+            if "loadCodeAssist" in req.full_url:
+                if "tok-a" in req.headers.get("Authorization", ""):
+                    raise AssertionError("should not call loadCodeAssist when paid_tier is already in auth file")
+                return FakeResponse({"paidTier": {"id": "g1-ultra-tier", "name": "Google AI Ultra"}})
+            return FakeResponse({"groups": [], "buckets": [], "models": {}})
+
+        with mock.patch.object(antigravity, "CLIPROXY_HOME", self.root), \
+                mock.patch.object(antigravity, "AUTH_DIR", self.auth_dir), \
+                mock.patch.object(antigravity, "ACCOUNTS_FILE", self.accounts_file), \
+                mock.patch.object(antigravity.urllib.request, "urlopen", side_effect=fake_urlopen):
+            provider = antigravity.AntigravityProvider()
+            res = provider.get_quota()
+
+        by_email = {a["email"]: a for a in res["accounts"]}
+        self.assertEqual(res["tier"], "Ultra")
+        self.assertEqual(by_email["a@example.com"]["tier"], "Ultra")
+        self.assertEqual(by_email["b@example.com"]["tier"], "Ultra")
+
 
 if __name__ == "__main__":
     unittest.main()

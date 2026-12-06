@@ -19,6 +19,42 @@ from core.config import ACCOUNTS_FILE, AUTH_DIR, CLIPROXY_HOME, get_agy_auth_fil
 from core.utils import fmt_relative_reset_from_iso, fmt_local_datetime, parse_iso_datetime
 
 WEEKLY_HORIZON_HOURS = 36
+TIER_CACHE_SEC = 6 * 3600
+
+
+def _tier_text(raw):
+    if isinstance(raw, dict):
+        return str(raw.get("id") or raw.get("name") or "").strip()
+    return str(raw or "").strip()
+
+
+def normalize_agy_tier(raw):
+    t = _tier_text(raw).lower()
+    if "ultra" in t:
+        return "Ultra"
+    if "pro" in t or "plus" in t or "g1-pro" in t:
+        return "Pro"
+    if "free" in t or "standard" in t or "legacy" in t:
+        return "Free"
+    return "Pro"
+
+
+def _tier_from_auth_dict(d):
+    if not isinstance(d, dict):
+        return ""
+    hints = d.get("antigravity_capability_hints") if isinstance(d.get("antigravity_capability_hints"), dict) else {}
+    for val in (
+        d.get("paid_tier"),
+        hints.get("paid_tier"),
+        d.get("subscription_tier"),
+        d.get("current_tier"),
+        hints.get("current_tier"),
+        hints.get("tier"),
+    ):
+        txt = _tier_text(val)
+        if txt:
+            return txt
+    return ""
 
 
 def _format_http_error(err):
@@ -51,17 +87,6 @@ def _format_http_error(err):
     if short_msg:
         return f"HTTP {code}: {short_msg}"
     return f"HTTP {code}"
-
-
-def normalize_agy_tier(raw):
-    t = str(raw or "").strip().lower()
-    if "ultra" in t:
-        return "Ultra"
-    if "free" in t or "standard" in t or "legacy" in t:
-        return "Free"
-    if "pro" in t or "plus" in t or "g1" in t:
-        return "Pro"
-    return "Pro"
 
 
 def hours_until(raw_reset, now=None):
@@ -106,6 +131,7 @@ class AntigravityProvider:
     def __init__(self):
         self._cache_data = None
         self._last_probe_time = 0
+        self._tier_cache = {}
 
     def invalidate_cache(self):
         self._cache_data = None
@@ -159,6 +185,7 @@ class AntigravityProvider:
                     "email": email,
                     "file": fn,
                     "project_id": (d.get("project_id") or hints.get("project_id") or "") if isinstance(d, dict) else "",
+                    "tier": normalize_agy_tier(_tier_from_auth_dict(d)),
                     "disabled": bool(d.get("disabled")) if isinstance(d, dict) else False,
                     "is_paused": is_paused,
                     "expired": str(d.get("expired") or "") if isinstance(d, dict) else "",
@@ -354,6 +381,25 @@ class AntigravityProvider:
                 pass
         return auth_data.get("access_token")
 
+    def _lookup_code_assist_tier(self, email, endpoint, req_headers):
+        key = str(email or "").lower()
+        now = time.time()
+        cached = self._tier_cache.get(key)
+        if cached and (now - cached[0] < TIER_CACHE_SEC):
+            return cached[1]
+        found = ""
+        try:
+            payload = json.dumps({"metadata": {"ideType": "ANTIGRAVITY"}}).encode("utf-8")
+            req = urllib.request.Request(f"{endpoint}/v1internal:loadCodeAssist", data=payload, headers=req_headers)
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, dict):
+                found = _tier_text(data.get("paidTier")) or _tier_text(data.get("currentTier"))
+        except Exception:
+            found = ""
+        self._tier_cache[key] = (now, found)
+        return found
+
     def _probe_account_file(self, auth_file, include_models=False):
         with open(auth_file, "r", encoding="utf-8") as f:
             d = json.load(f)
@@ -467,12 +513,19 @@ class AntigravityProvider:
         models_list.sort(key=lambda x: x["id"])
 
         raw_tier = (
-            summary_data.get("userTier")
-            or prod_summary.get("userTier")
-            or summary_data.get("tier")
-            or prod_summary.get("tier")
-            or d.get("subscription_tier")
-            or hints.get("tier")
+            _tier_text(d.get("paid_tier"))
+            or _tier_text(hints.get("paid_tier"))
+            or _tier_text(summary_data.get("paidTier"))
+            or _tier_text(prod_summary.get("paidTier"))
+            or _tier_text(summary_data.get("userTier"))
+            or _tier_text(prod_summary.get("userTier"))
+            or _tier_text(summary_data.get("tier"))
+            or _tier_text(prod_summary.get("tier"))
+            or _tier_text(d.get("subscription_tier"))
+            or self._lookup_code_assist_tier(email, endpoint, req_headers)
+            or _tier_text(d.get("current_tier"))
+            or _tier_text(hints.get("current_tier"))
+            or _tier_text(hints.get("tier"))
         )
         tier = normalize_agy_tier(raw_tier)
         is_available = (not is_probe_error) and (gemini_5h_rem > 0) and (gemini_wk_rem > 0)
@@ -568,7 +621,7 @@ class AntigravityProvider:
                 enriched_accounts.append({
                     **acc,
                     "priority": idx + 1,
-                    "tier": "Pro",
+                    "tier": acc.get("tier") or "Pro",
                     "quota_loaded": False,
                     "is_available": False,
                     "is_probe_error": False,
