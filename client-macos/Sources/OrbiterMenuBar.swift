@@ -316,6 +316,34 @@ struct AgyAccountItem: Identifiable {
     }
 }
 
+struct CodexAccountItem: Identifiable {
+    var id: String { email }
+    let email: String
+    let file: String
+    let plan: String
+    let disabled: Bool
+    let isPaused: Bool
+    var isUsable: Bool = true
+    var isAvailable: Bool = true
+    var quotaLoaded: Bool = false
+    var isProbeError: Bool = false
+    var errorHint: String = ""
+    var used5h: Int = 0
+    var remaining5h: Int = 100
+    var reset5h: String = ""
+    var usedWeekly: Int = 0
+    var remainingWeekly: Int = 100
+    var resetWeekly: String = ""
+
+    func quotaCells(isUsedMode: Bool) -> [QuotaCell] {
+        guard !isPaused && !disabled && quotaLoaded else { return [] }
+        return [
+            QuotaCell.make(label: "5h", used: used5h, remaining: remaining5h, reset: reset5h, emptyReset: "Chưa bắt đầu", isUsedMode: isUsedMode),
+            QuotaCell.make(label: "Tuần", used: usedWeekly, remaining: remainingWeekly, reset: resetWeekly, emptyReset: "Chưa có mốc", isUsedMode: isUsedMode)
+        ]
+    }
+}
+
 struct RouteRow: Identifiable {
     let id: String
     let subDetails: String
@@ -1147,6 +1175,143 @@ struct AntigravityFullCardView: View {
     }
 }
 
+struct CodexFullCardView: View {
+    @ObservedObject var state: QuotaState
+
+    var body: some View {
+        let codexBrand = Color(red: 16/255, green: 163/255, blue: 127/255)
+        let isUsedMode = self.state.quotaDisplayMode == "used"
+
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "terminal.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(codexBrand)
+                        Text("Codex")
+                            .font(.headline)
+                            .fontWeight(.bold)
+                    }
+                    Text(self.state.lastQuotaFetchAgoText)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(self.state.codexEmail.isEmpty ? "Chưa có tài khoản" : self.state.codexEmail)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Text("Gói \(self.state.codexPlan)")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 10) {
+                let c5hVal = isUsedMode ? self.state.codexUsed5h : self.state.codexRemaining5h
+                let c5hTitle = isUsedMode ? "Phiên 5h: \(c5hVal)% đã dùng" : "Phiên 5h còn lại: \(c5hVal)%"
+                let c5hPace = isUsedMode ? "\(self.state.codexRemaining5h)% còn lại" : "Đã dùng \(self.state.codexUsed5h)%"
+
+                MetricRow(
+                    title: c5hTitle,
+                    percent: Double(c5hVal),
+                    resetText: formatResetWithEst(raw: self.state.codexReset5h),
+                    tint: codexBrand,
+                    paceText: c5hPace,
+                    paceMarker: nil
+                )
+
+                let cWkVal = isUsedMode ? self.state.codexUsedWeekly : self.state.codexRemainingWeekly
+                let cWkTitle = isUsedMode ? "Hàng tuần: \(cWkVal)% đã dùng" : "Hàng tuần còn lại: \(cWkVal)%"
+                let cWkPace = isUsedMode ? "\(self.state.codexRemainingWeekly)% còn lại" : "Đã dùng \(self.state.codexUsedWeekly)%"
+
+                MetricRow(
+                    title: cWkTitle,
+                    percent: Double(cWkVal),
+                    resetText: formatResetWithEst(raw: self.state.codexResetWeekly),
+                    tint: Color(red: 245/255, green: 197/255, blue: 66/255),
+                    paceText: cWkPace,
+                    paceMarker: nil
+                )
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Thứ tự sử dụng")
+                        .font(.footnote)
+                        .fontWeight(.semibold)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(self.state.codexUsableCount)/\(self.state.codexAccounts.count) khả dụng")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                let activeEmail = (self.state.codexAccounts.first { !$0.isPaused && !$0.disabled && $0.isAvailable }
+                    ?? self.state.codexAccounts.first { $0.isUsable })?.email ?? self.state.codexEmail
+
+                ForEach(Array(self.state.codexAccounts.enumerated()), id: \.element.id) { idx, acc in
+                    let isCur = acc.email.lowercased() == activeEmail.lowercased() && acc.isUsable
+                    let isRowAvailable = !acc.isPaused && !acc.disabled && acc.isAvailable
+                    let rowSubDetails: String = {
+                        if acc.isPaused { return "Đã cách ly" }
+                        if acc.disabled { return "Đang tắt" }
+                        if acc.isProbeError {
+                            return acc.errorHint.isEmpty ? "Không đọc được quota Codex" : "Lỗi kiểm tra: \(acc.errorHint)"
+                        }
+                        return "OpenAI Codex · Gói \(acc.plan)"
+                    }()
+                    let rowStatusText: String? = isRowAvailable ? (isCur ? "Đang dùng" : "Sẵn sàng") : nil
+                    let rowUnavailableLabel = acc.isPaused ? "Cách ly" : (acc.disabled ? "Đang tắt" : "Hết quota")
+                    let rowProbeErrorLabel: String = {
+                        let h = acc.errorHint
+                        if h.contains("401") { return "401" }
+                        if h.contains("403") { return "403" }
+                        if h.contains("429") { return "429" }
+                        return "Lỗi"
+                    }()
+
+                    CompactAccountRowView(
+                        email: acc.email,
+                        index: idx,
+                        totalCount: self.state.codexAccounts.count,
+                        subDetails: rowSubDetails,
+                        cells: acc.quotaCells(isUsedMode: isUsedMode),
+                        isAvailable: isRowAvailable,
+                        isCurrent: isCur,
+                        isProbeError: acc.isProbeError,
+                        isDisabled: acc.disabled,
+                        onMoveUp: { self.state.moveCodexAccount(fromIndex: idx, toIndex: idx - 1) },
+                        onMoveDown: { self.state.moveCodexAccount(fromIndex: idx, toIndex: idx + 1) },
+                        onSwitch: {
+                            if self.state.codexAccounts.count > 1 && !acc.isPaused && !acc.disabled && !isCur {
+                                AppDelegate.shared?.confirmCodexSwitch(to: acc.email)
+                            }
+                        },
+                        onToggleEnabled: acc.isPaused ? nil : { AppDelegate.shared?.confirmCodexToggleEnabled(email: acc.email, enable: acc.disabled) },
+                        unavailableLabel: rowUnavailableLabel,
+                        probeErrorLabel: rowProbeErrorLabel,
+                        statusText: rowStatusText,
+                        badge: acc.plan,
+                        helpText: acc.email,
+                        accentTint: codexBrand
+                    )
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 6)
+        .padding(.bottom, 6)
+        .frame(width: 365, alignment: .topLeading)
+    }
+}
+
 
 func formatTelemetryInterval(_ ms: Double) -> String {
     if ms < 1000.0 {
@@ -1425,6 +1590,18 @@ class QuotaState: ObservableObject {
     @Published var agyProject = "hazel-dock"
     @Published var agyTier = "Pro"
     @Published var agyAccounts: [AgyAccountItem] = []
+
+    @Published var codexHasUsableAccounts: Bool = false
+    @Published var codexUsableCount: Int = 0
+    @Published var codexEmail: String = ""
+    @Published var codexPlan: String = "Team"
+    @Published var codexUsed5h: Int = 0
+    @Published var codexRemaining5h: Int = 100
+    @Published var codexReset5h: String = ""
+    @Published var codexUsedWeekly: Int = 0
+    @Published var codexRemainingWeekly: Int = 100
+    @Published var codexResetWeekly: String = ""
+    @Published var codexAccounts: [CodexAccountItem] = []
     @Published var geminiUsed = 48
     @Published var geminiReset = "3h 14m"
     @Published var agyClaudeUsed = 57
@@ -1804,7 +1981,139 @@ class QuotaState: ObservableObject {
         }.resume()
     }
 
+    func moveCodexAccount(fromIndex: Int, toIndex: Int) {
+        guard fromIndex >= 0, fromIndex < codexAccounts.count,
+              toIndex >= 0, toIndex < codexAccounts.count,
+              fromIndex != toIndex else { return }
+        var accounts = codexAccounts
+        let moved = accounts.remove(at: fromIndex)
+        accounts.insert(moved, at: toIndex)
+        self.codexAccounts = accounts
+        if let top = accounts.first(where: { !$0.isPaused && !$0.disabled && $0.isAvailable })
+            ?? accounts.first(where: { $0.isUsable }) {
+            self.codexEmail = top.email
+            self.codexPlan = top.plan
+            if top.quotaLoaded {
+                self.codexUsed5h = top.used5h
+                self.codexRemaining5h = top.remaining5h
+                self.codexReset5h = top.reset5h
+                self.codexUsedWeekly = top.usedWeekly
+                self.codexRemainingWeekly = top.remainingWeekly
+                self.codexResetWeekly = top.resetWeekly
+            }
+            self.onUpdate?()
+        }
+        self.saveCodexOrder()
+    }
+
+    func saveCodexOrder() {
+        let newOrder = self.codexAccounts.filter { !$0.isPaused }.map { $0.email }
+        guard !newOrder.isEmpty, let url = URL(string: "\(self.baseUrl)/v1/codex-set-order") else { return }
+        var req = authedRequest(url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["order": newOrder])
+        URLSession.shared.dataTask(with: req) { _, _, _ in
+            DispatchQueue.main.async {
+                self.fetchData()
+            }
+        }.resume()
+    }
+
+    func setCodexPrimary(email: String, onError: @escaping (String) -> Void) {
+        guard let url = URL(string: "\(self.baseUrl)/v1/codex-set-priority") else { return }
+        var req = authedRequest(url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["email": email])
+        URLSession.shared.dataTask(with: req) { data, response, error in
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let body = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            DispatchQueue.main.async {
+                if status != 200 {
+                    onError(body?["error"] as? String ?? error?.localizedDescription ?? "HTTP \(status)")
+                }
+                self.fetchData()
+            }
+        }.resume()
+    }
+
+    func setCodexEnabled(email: String, enabled: Bool, onError: @escaping (String) -> Void) {
+        guard let url = URL(string: "\(self.baseUrl)/v1/codex-set-enabled") else { return }
+        var req = authedRequest(url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["email": email, "enabled": enabled])
+        URLSession.shared.dataTask(with: req) { data, response, error in
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let body = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            DispatchQueue.main.async {
+                if status != 200 {
+                    onError(body?["error"] as? String ?? error?.localizedDescription ?? "HTTP \(status)")
+                }
+                self.fetchData()
+            }
+        }.resume()
+    }
+
     func fetchData() {
+        if let codexUrl = URL(string: "\(self.baseUrl)/v1/codex-quota") {
+            URLSession.shared.dataTask(with: authedRequest(codexUrl)) { data, response, _ in
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                guard status == 200, let data = data,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    if status == 404 {
+                        DispatchQueue.main.async {
+                            self.codexHasUsableAccounts = false
+                            self.codexUsableCount = 0
+                            self.codexAccounts = []
+                            self.onUpdate?()
+                        }
+                    }
+                    return
+                }
+                DispatchQueue.main.async {
+                    self.codexHasUsableAccounts = json["has_usable_accounts"] as? Bool ?? false
+                    self.codexUsableCount = json["usable_count"] as? Int ?? 0
+                    self.codexEmail = json["email"] as? String ?? ""
+                    self.codexPlan = json["plan"] as? String ?? "Team"
+                    self.codexUsed5h = json["used_5h"] as? Int ?? 0
+                    self.codexRemaining5h = json["remaining_5h"] as? Int ?? max(0, 100 - self.codexUsed5h)
+                    self.codexReset5h = json["reset_5h"] as? String ?? ""
+                    self.codexUsedWeekly = json["used_weekly"] as? Int ?? 0
+                    self.codexRemainingWeekly = json["remaining_weekly"] as? Int ?? max(0, 100 - self.codexUsedWeekly)
+                    self.codexResetWeekly = json["reset_weekly"] as? String ?? ""
+                    if let accArr = json["accounts"] as? [[String: Any]] {
+                        self.codexAccounts = accArr.compactMap { a in
+                            guard let em = a["email"] as? String, !em.isEmpty else { return nil }
+                            let u5 = a["used_5h"] as? Int ?? 0
+                            let uw = a["used_weekly"] as? Int ?? 0
+                            return CodexAccountItem(
+                                email: em,
+                                file: a["file"] as? String ?? "",
+                                plan: a["plan"] as? String ?? "Team",
+                                disabled: a["disabled"] as? Bool ?? false,
+                                isPaused: a["is_paused"] as? Bool ?? false,
+                                isUsable: a["is_usable"] as? Bool ?? false,
+                                isAvailable: a["is_available"] as? Bool ?? false,
+                                quotaLoaded: a["quota_loaded"] as? Bool ?? false,
+                                isProbeError: a["is_probe_error"] as? Bool ?? false,
+                                errorHint: a["error_hint"] as? String ?? "",
+                                used5h: u5,
+                                remaining5h: a["remaining_5h"] as? Int ?? max(0, 100 - u5),
+                                reset5h: a["reset_5h"] as? String ?? "",
+                                usedWeekly: uw,
+                                remainingWeekly: a["remaining_weekly"] as? Int ?? max(0, 100 - uw),
+                                resetWeekly: a["reset_weekly"] as? String ?? ""
+                            )
+                        }
+                    } else {
+                        self.codexAccounts = []
+                    }
+                    self.onUpdate?()
+                }
+            }.resume()
+        }
         if let agyUrl = URL(string: "\(self.baseUrl)/v1/antigravity-quota") {
             URLSession.shared.dataTask(with: authedRequest(agyUrl)) { data, _, _ in
                 guard let data = data,
@@ -2414,6 +2723,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     
     var claudeItem: NSStatusItem!
     var agyItem: NSStatusItem!
+    var codexItem: NSStatusItem!
     var ubuntuItem: NSStatusItem!
     
     let state = QuotaState()
@@ -2446,6 +2756,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     
     var claudeHostingView: NSView?
     var agyHostingView: NSView?
+    var codexHostingView: NSView?
     var ubuntuHostingView: NSView?
     
     func adjustMenuHostingHeights() {
@@ -2459,6 +2770,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let h = ah.fittingSize.height
             if h > 50 {
                 ah.frame = NSRect(x: 0, y: 0, width: 365, height: h)
+            }
+        }
+        if let xh = codexHostingView {
+            let h = xh.fittingSize.height
+            if h > 50 {
+                xh.frame = NSRect(x: 0, y: 0, width: 365, height: h)
             }
         }
         if let uh = ubuntuHostingView {
@@ -2589,6 +2906,51 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         claudeMenu.addItem(quitItem)
         claudeMenu.delegate = self
         claudeItem.menu = claudeMenu
+
+        codexItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        codexItem.isVisible = state.codexHasUsableAccounts
+        if let btn = codexItem.button {
+            if let img = NSImage(systemSymbolName: "terminal", accessibilityDescription: "Codex") {
+                img.isTemplate = true
+                btn.image = img
+                btn.imagePosition = .imageLeading
+            }
+            let isUsed = state.quotaDisplayMode == "used"
+            let x5h = isUsed ? state.codexUsed5h : state.codexRemaining5h
+            let xWk = isUsed ? state.codexUsedWeekly : state.codexRemainingWeekly
+            btn.title = " 5h \(x5h)% · W \(xWk)%"
+            btn.toolTip = "Codex Quota (5h: \(x5h)% · W: \(xWk)%)"
+        }
+        let codexMenu = NSMenu()
+        let codexMenuItem = NSMenuItem()
+        let codexHosting = MenuHostingView(rootView: CodexFullCardView(state: state))
+        self.codexHostingView = codexHosting
+        let codexHeight = codexHosting.fittingSize.height
+        let finalCodexH = (codexHeight > 100 && codexHeight < 1000) ? codexHeight : 420
+        codexHosting.frame = NSRect(x: 0, y: 0, width: 365, height: finalCodexH)
+        codexMenuItem.view = codexHosting
+        codexMenu.addItem(codexMenuItem)
+        codexMenu.addItem(NSMenuItem.separator())
+
+        let codexRefreshItem = NSMenuItem(title: "Làm mới", action: #selector(self.refreshClicked), keyEquivalent: "r")
+        if let img = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil) {
+            codexRefreshItem.image = img
+        }
+        codexMenu.addItem(codexRefreshItem)
+
+        let codexSettingsItem = NSMenuItem(title: "Cài đặt", action: #selector(self.settingsClicked), keyEquivalent: ",")
+        if let img = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil) {
+            codexSettingsItem.image = img
+        }
+        codexMenu.addItem(codexSettingsItem)
+
+        let codexQuitItem = NSMenuItem(title: "Thoát", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        if let img = NSImage(systemSymbolName: "xmark.square", accessibilityDescription: nil) {
+            codexQuitItem.image = img
+        }
+        codexMenu.addItem(codexQuitItem)
+        codexMenu.delegate = self
+        codexItem.menu = codexMenu
         
         // 3. Ubuntu Server Hub Item & Native NSMenu (Dedicated MenuBar Module)
         ubuntuItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -2661,6 +3023,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let dispWk = gemWk
                 agyBtn.title = " 5h \(disp5h)% · W \(dispWk)%"
                 agyBtn.toolTip = "Antigravity Quota (\(isUsed ? "Đã dùng" : "Còn lại")):\n• Gemini: 5h \(gem5h)% · Tuần \(gemWk)%\n• Claude/GPT: 5h \(cg5h)% · Tuần \(cgWk)%"
+            }
+            self.codexItem.isVisible = self.state.codexHasUsableAccounts
+            if self.state.codexHasUsableAccounts, let cBtn = self.codexItem.button {
+                if cBtn.image == nil {
+                    if let img = NSImage(systemSymbolName: "terminal", accessibilityDescription: "Codex") {
+                        img.isTemplate = true
+                        cBtn.image = img
+                        cBtn.imagePosition = .imageLeading
+                    }
+                }
+                let isUsed = self.state.quotaDisplayMode == "used"
+                let x5h = isUsed ? self.state.codexUsed5h : self.state.codexRemaining5h
+                let xWk = isUsed ? self.state.codexUsedWeekly : self.state.codexRemainingWeekly
+                cBtn.title = " 5h \(x5h)% · W \(xWk)%"
+                cBtn.toolTip = "Codex Quota (\(isUsed ? "Đã dùng" : "Còn lại")): 5h \(x5h)% · Tuần \(xWk)% (\(self.state.codexEmail))"
             }
             if let uBtn = self.ubuntuItem.button {
                 if uBtn.image == nil {
@@ -2787,6 +3164,44 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         state.setAgyEnabled(email: email, enabled: enable) { msg in
             let err = NSAlert()
             err.messageText = enable ? "Không bật được tài khoản AGY" : "Không tắt được tài khoản AGY"
+            err.informativeText = msg
+            err.alertStyle = .critical
+            NSApp.activate(ignoringOtherApps: true)
+            err.runModal()
+        }
+    }
+
+    func confirmCodexSwitch(to email: String) {
+        let alert = NSAlert()
+        alert.messageText = "Chuyển tài khoản Codex ưu tiên?"
+        alert.informativeText = "Đặt \(email) làm tài khoản Codex số #1 trên node."
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "Đặt làm #1")
+        alert.addButton(withTitle: "Hủy bỏ")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        state.setCodexPrimary(email: email) { msg in
+            let err = NSAlert()
+            err.messageText = "Không chuyển được tài khoản Codex"
+            err.informativeText = msg
+            err.alertStyle = .critical
+            NSApp.activate(ignoringOtherApps: true)
+            err.runModal()
+        }
+    }
+
+    func confirmCodexToggleEnabled(email: String, enable: Bool) {
+        let alert = NSAlert()
+        alert.messageText = enable ? "Bật tài khoản Codex?" : "Tắt tài khoản Codex?"
+        alert.informativeText = enable ? "\(email)\n\nCho phép CLIProxy dùng lại tài khoản này." : "\(email)\n\nTạm ngưng tài khoản này trong pool Codex."
+        alert.alertStyle = enable ? .informational : .warning
+        alert.addButton(withTitle: enable ? "Bật" : "Tắt")
+        alert.addButton(withTitle: "Hủy bỏ")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        state.setCodexEnabled(email: email, enabled: enable) { msg in
+            let err = NSAlert()
+            err.messageText = enable ? "Không bật được tài khoản Codex" : "Không tắt được tài khoản Codex"
             err.informativeText = msg
             err.alertStyle = .critical
             NSApp.activate(ignoringOtherApps: true)

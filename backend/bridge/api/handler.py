@@ -16,6 +16,7 @@ class BridgeApiHandler(BaseHTTPRequestHandler):
     timeout = 15
     claude_provider = None
     agy_provider = None
+    codex_provider = None
     console_provider = None
     backup_provider = None
     usage_collector = None
@@ -137,6 +138,13 @@ class BridgeApiHandler(BaseHTTPRequestHandler):
                 self.send_json(200, data)
             else:
                 self.send_json(404, {"error": "Antigravity credentials not found or offline"})
+        elif self.path.startswith("/v1/codex-quota"):
+            if not self.codex_provider:
+                self.send_json(503, {"error": "Codex provider unavailable"})
+                return
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            force = (query.get("refresh") or ["0"])[0] in ("1", "true", "yes")
+            self.send_json(200, self.codex_provider.get_quota(force=force))
         elif self.path.startswith("/v1/system-telemetry"):
             if not self.system_provider:
                 self.send_json(503, {"error": "System provider not initialized"})
@@ -403,6 +411,31 @@ class BridgeApiHandler(BaseHTTPRequestHandler):
                 self.send_json(503, {"error": "Antigravity provider unavailable"})
                 return
             status, result = self.agy_provider.set_project_id(req_data.get("email"), req_data.get("project_id"))
+            self.send_json(status, result)
+
+        elif self.path.startswith("/v1/codex-set-priority"):
+            if not self.codex_provider:
+                self.send_json(503, {"error": "Codex provider unavailable"})
+                return
+            status, result = self.codex_provider.set_primary(req_data.get("email"))
+            self.send_json(status, result)
+
+        elif self.path.startswith("/v1/codex-set-order"):
+            if not self.codex_provider:
+                self.send_json(503, {"error": "Codex provider unavailable"})
+                return
+            status, result = self.codex_provider.set_order(req_data.get("order"))
+            self.send_json(status, result)
+
+        elif self.path.startswith("/v1/codex-set-enabled"):
+            if not self.codex_provider:
+                self.send_json(503, {"error": "Codex provider unavailable"})
+                return
+            enabled = req_data.get("enabled")
+            if not isinstance(enabled, bool):
+                self.send_json(400, {"error": "Need 'email' and boolean 'enabled'"})
+                return
+            status, result = self.codex_provider.set_account_enabled(req_data.get("email"), enabled)
             self.send_json(status, result)
 
         else:
