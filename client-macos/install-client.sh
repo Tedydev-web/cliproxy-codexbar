@@ -44,6 +44,7 @@ chmod +x "${BIN_TARGET}"
 if [ -d "${SCRIPT_DIR}/Resources" ]; then
     cp -f "${SCRIPT_DIR}/Resources/icon-claude.png" /tmp/icon-claude.png 2>/dev/null || true
     cp -f "${SCRIPT_DIR}/Resources/icon-antigravity.png" /tmp/icon-antigravity.png 2>/dev/null || true
+    cp -f "${SCRIPT_DIR}/Resources/icon-codex.png" /tmp/icon-codex.png 2>/dev/null || true
 fi
 
 # 4. Cấu hình tự khởi động cùng máy qua LaunchAgent

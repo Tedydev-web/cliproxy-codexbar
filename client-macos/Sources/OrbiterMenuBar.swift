@@ -1186,9 +1186,14 @@ struct CodexFullCardView: View {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
-                        Image(systemName: "terminal.fill")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(codexBrand)
+                        if let nsImg = loadTemplateIcon(name: "codex") {
+                            Image(nsImage: nsImg)
+                                .renderingMode(.template)
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                                .frame(width: 14, height: 14)
+                                .foregroundStyle(codexBrand)
+                        }
                         Text("Codex")
                             .font(.headline)
                             .fontWeight(.bold)
@@ -2489,6 +2494,8 @@ let ICON_AGY_B64 = "iVBORw0KGgoAAAANSUhEUgAAACQAAAAkCAYAAADhAJiYAAAAAXNSR0IArs4c
 // Official DeepSeek Whale Brand Icon from steipete/CodexBar (Template Monochrome PNG)
 let ICON_DEEPSEEK_B64 = "iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAAABmJLR0QA/wD/AP+gvaeTAAAEoElEQVRoge2ZfWhWVRzHv8e5Tc23lqyyciILXRkJWuFLf2wVagUVYqJE1CoINYioYIRl2QtBBQVJBEVBhRJlRv3RexQRYYIWZFAxs7ZWviwdNd30+fTHuQ+d3Z1777n3eSYU+8JgnPt7+X7Pc875/c690ihG8d8GMAtoKupvqkmmDGCMpHmSmiT1S/rYGDOQYPu6pH5jzI0jwSUXgOnAw0AP/6IErEqwrwf6gN+AsUVyBjlFM7pEUqukOZKmSjpF0oCkHyV1Slog6RpJtTH3DmPM1oTQF0uaGP2tk/R0Tv6ZxA3QDvxEMRwEalLir3RsjwMPAeMCeN0EbMsymgZ8VJB4Gb9k5LjN4/MNcGaKzzLgGNAtJSwh4CxJn0pqzpqNDJwNXG6M+TDhea9n7AJJr8kuVwHnSlou6TRJLZKuk+XtnxzsxtpV4cy72A8sSci1OMVvHvAodmn58EqSgKeqSL6Mo8ByT64p2OXgw56MmHf4yLdij72RQD/Q6sn5foFYJewyHxLIADurydiDQ8DsWN7rC8QZvqeAq6vLNRHfA1NiE/d5Dv9BYIFPwDsjwTYB27HFsZy7GegO9L3TR74Bq+xk4oEYh7nYJZaEY8DaYeQj59UnhfJQlIBbYjze9NjtBTYDM33cy4VsoTPWK2mnpB5JkyXNlTTLq7wyGEnPA7XGmOcAI2lRzOZZY8z6zEjAZ47iGZ7nM4C7gZ9H6NfYDqzyjG8KmooYsfEpdvXAeqArB7kSsAG4AXgvp7AHQwW41fCcAPupwFuBJPYRdaTYI/PxHAJuDiFfE3OaHyjaAPeS3Ku4+B14IcplgDcCBcT3hJfIWIa2DytDBDj+7WS3H+uwt64rI5/pwJEAAQ1Z+ccYY45LOuyMXZhHgDHmRUl3ZZidIalO0oTIp1tS1gbtMsYcCiIB/OCofjfIaXiMJwJmdIVjPwk4nGKbdA0dgnI5P+CMXQrUFdDQIemrDJul5X+MMX2StqTYfhGcGdgSU98W7Dw0TgvJ/T3ACWAtdiM3Ap+k2J6XJ/F9MefCbweATSmkyviT9NPru7xJL4sFOADUFxQwkfDOMgkb8yYdj70xuVhdREAU79YKyA8SUEx9Sd+OBdqF07PnjFUDfFtQQNDp40u6xhNsTaFgNt4VBcgPAi1FE47DlnwXncCkCkSEtgxlbC6aq5zwfk/Ql1LsG4AvgXuA+DtRAU3AX4Hku3DuykUFTAb+8ARvT7A/3bH5Gv9dYkMA+RKwrCLyTkLfCTIIXJtgv9ux6wEWx57XATsyBDxTFfJRQgN84ElyFM+mxnaaLv4GrorZNAO9KQJup+D3gSQR0/C/Ui8BjwETHNtFHrsBYnUEaIvGk7AX+9q80NHtE3E+yd3iQeBl4MkosQ8nsPdo48RcQXqvBLb+DNtLRUUsZXiFzovdQAf2F5hPWK+U61KVJaKN9L49L45g34c+gq3W7i+yH3gVZ4lWS8RsircGLn4FLorFrgVOpdIaECCiHthIeGGKYyvQOKIkA4U0Yj/GdQaQ7sVelhZmRy6Gwh+6safLHEmXSJopqVH2o3afpH2S9kjaEb00GMX/Fv8AkgohsjDF8bwAAAAASUVORK5CYII="
 
+let ICON_CODEX_B64 = "iVBORw0KGgoAAAANSUhEUgAAACQAAAAkCAYAAADhAJiYAAAE/klEQVR42r2YaYhWVRjH//d9x3dSG1xyFGqk0kwCixYKyRq1lPkgLdCKYGFlBgaTYIuYlIEtWPjBRIQWKoxCFDVsoUQNLSJDraEFslxCzMpsUdNm5teH/hcej/edeZ2wC4d7luc893+e/Z4MUA+fLPR7zCR96nqwp+x3RwKu7Ln/BC47CQllbp1hrq/HR8JcyaBKQXrUCrR0EmDwx5slvSDpa0n7Je2RtFFSq6T+psHS6gjjcqLmHksoZ1KRtETSVI8PSNolqZ+kYZ7bLek+SVskjTSQA5J2SDoWhNBZ9WtAVy0DykAd8Bb/PmuBZqCPaSrA2cBTXm8HjnH88z3wGNDPe0rVvtkdoLLfj5vxggRs3j8HeDEA2O7xYuAd4IjnvwEu6wpUV2DqvGkI8BewOYCsc38g8GQA8h4wJgEr4CxgoWn2AyNMU6oVUDn0W81okpnk7W5gr9e+Am6qwqtX6M8x/fvVpNQVmKuANbaHQ0CT5wcDG834D2BWsKe8jQOWAOPD3Gl+f+i9VxQcXtXAPBjU0AEcNBAB14RTNiX7zwNeSQz6ZeDcQHMb0AnMC6ZRCCgHc2/Q9XXAeoNq9PrVHj8S9jYAc4HfvXcLMAP4xONDpq/3wQBWdiWhXJdDvflg8IYNPtEgj5vN8GGPJwPfeu4wMDV8oAJMB370ehtwl0PDByGsnAAoF1vuMa0B/foE0DjTvOZTAhwFDri/IthH3hqBZxIzWFRNZdFz2nzKAUFqKaAJiY28Dgy3K78Z5pcW2NiocIitBnqc+8cA1+AAtj3RbQ5oiGnHm+G2xIvyNh74wjQ/AzOB3gnNo15fk7p/BHS6AW1JRLnOIq6EDwI8FOyk5JbTzE5SyOfADQnf1V67NgogZvvDkn6QNFxSn1Dv9HJCnOn3r57v7QzembSypHq/J0t6TtKFklZJmm++mfuSNE0FtUudma1zCdEcSobFzthPS/pI0qSkSswKKoN2v/dImiVpooFMDPu2SfpJ0uhQ3GVpDLrI9vJZEvKHOvJGL3kiqQjKQf3zTDfO8xV74qbke586TzbkvIoC47Nmtip4Vt5GO34A/Onc1JAEyDnAL6bJjX6A7WlzOEQJ2GHa+iJAsfZZa4Z7gDsLkuAUYLdpdgC3AjcD34WaCKcZuQ6KgEpOJx1poi0qOeRa5m+LE4t6bEJbsae1B1W2280XeDw2AfRx0MQi09wRv53W1Ngwh9ngr5S0VNIYSRskvSrpfNM2ueV/IcskjZK0UNJvBb9HWaizp0i6X1KbpOVhrWq2X2H0TSF/bfLcEeANGylOoBMSPnMtrVxC/b1vKzA/lC6XFgXGIpXN9qZoPxlwTyjK9gLT0lwE3G7bw5WBgDOCoQN8aQc5oUhLAeWLI+3+2z1XF8JAI3BLKEfydrkNNE+2c124Zc51R230M50VTig9uqsYXzLzJSG+ZAX0ZwLPJ8l2RCLx6V67PnH7mor8nLi/AxeuiVqSJNkIPOBCLk+2LWE9p+0L7HJN1BB+Hk7qNyiXxCBgeTj9PkfxNseQ3NVnVOEzGHg32GOhmmr9DYrqabFn7XS9tN/BMy8zVgM3AhdYhaMsvX1en18LmFp+FFNdl22QlaC2ZVR/9gXJlLoDA9R8+1F0BVMO40sktUi6WNJASTslrZf0toNk1//zPbyOKbqkKrqiKTpMx6m4H+ruWqcU7oGykA44VRdW/8vzD9Ufl2N+JBYkAAAAAElFTkSuQmCC"
+
 func loadTemplateIcon(name: String) -> NSImage? {
     if let img = NSImage(contentsOfFile: "/tmp/icon-\(name).png") {
         img.isTemplate = true
@@ -2500,6 +2507,8 @@ func loadTemplateIcon(name: String) -> NSImage? {
         b64 = ICON_DEEPSEEK_B64
     } else if name.contains("claude") {
         b64 = ICON_CLAUDE_B64
+    } else if name.contains("codex") {
+        b64 = ICON_CODEX_B64
     } else {
         b64 = ICON_AGY_B64
     }
@@ -2910,9 +2919,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         codexItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         codexItem.isVisible = state.codexHasUsableAccounts
         if let btn = codexItem.button {
-            if let img = NSImage(systemSymbolName: "terminal", accessibilityDescription: "Codex") {
-                img.isTemplate = true
-                btn.image = img
+            if let ic = loadTemplateIcon(name: "codex") {
+                btn.image = ic
                 btn.imagePosition = .imageLeading
             }
             let isUsed = state.quotaDisplayMode == "used"
@@ -3027,11 +3035,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.codexItem.isVisible = self.state.codexHasUsableAccounts
             if self.state.codexHasUsableAccounts, let cBtn = self.codexItem.button {
                 if cBtn.image == nil {
-                    if let img = NSImage(systemSymbolName: "terminal", accessibilityDescription: "Codex") {
-                        img.isTemplate = true
-                        cBtn.image = img
-                        cBtn.imagePosition = .imageLeading
-                    }
+                    cBtn.image = loadTemplateIcon(name: "codex")
+                    cBtn.imagePosition = .imageLeading
                 }
                 let isUsed = self.state.quotaDisplayMode == "used"
                 let x5h = isUsed ? self.state.codexUsed5h : self.state.codexRemaining5h
