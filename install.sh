@@ -39,7 +39,7 @@ WRAPPER
     systemctl --user enable --now cliproxy-quota-bridge.service
 
     # Cài đặt kèm Claude Token Keeper & Vault
-    echo ">> Cài đặt Claude Token Keeper & Vault (Refresh định kỳ mỗi 4h)..."
+    echo ">> Cài đặt Claude Token Keeper & Vault (giữ nguyên trạng thái timer)..."
     cd "${TMP_DIR}/token-keeper"
     ./setup-keeper.sh
 

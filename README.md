@@ -9,7 +9,7 @@
 ```
 ┌──────────────────────────────────────────────────────────────┐
 │  Linux / Server Host (Ubuntu @ 100.127.1.234)                │
-│  - Multi-account AI Token Keeper & Vault (Claude 4h cycle)   │
+│  - CLIProxy quản lý OAuth, Keeper mặc định tắt                │
 │  - cliproxy-quota-bridge (Python Daemon:8318)                │
 │  - System Monitor Kernel Telemetry (/proc, statvfs 1:1 btop) │
 │  - Cloudflared Quick Tunnels & Listening Dev Ports Manager   │
@@ -41,7 +41,7 @@
 - **Siêu nhẹ & Tiết kiệm tài nguyên**:
   - Không chạy lệnh subprocess nặng nề, loại bỏ hoàn toàn các hook cồng kềnh.
 
-### 2. Điều phối Hạn ngạch AI (Claude & Antigravity Proactive Keeper)
+### 2. Điều phối Hạn ngạch AI (Claude & Antigravity)
 - **Hỗ trợ Pool đa tài khoản**:
   - Quản lý thứ tự ưu tiên xả quota (`#1`, `#2`, `#3`) bằng nút mũi tên `▲▼` tức thì không độ trễ.
   - Bấm vào tài khoản để chuyển Active Account an toàn với hộp thoại xác nhận.
@@ -55,11 +55,20 @@
     - Qua ngày mai: `Đặt lại sau 18h · Mai 11:01:45`
     - Dài hạn: `Đặt lại sau 6d 15h · 19/10 08:26`
 - **Hai loại credential Claude trong pool**:
-  - **OAuth (`/login`)**: CLIProxy tự refresh mỗi 4h, nhưng refresh token chỉ sống khoảng 28–29 ngày kể từ lần đăng nhập gốc (quan sát thực tế, xoay vòng không kéo dài được). Token Keeper tính mốc 28 ngày và cảnh báo khi còn ≤ 3 ngày; hết hạn thì tự cách ly vào `~/.cliproxy/auth-paused`.
-  - **Setup-token (`claude setup-token`)**: access token sống 1 năm, không có refresh token. Đặt token vào `access_token` của auth file, để trống `refresh_token`/`id_token`, đặt `expired` = ngày tạo + 365 ngày. Token Keeper cảnh báo khi còn ≤ 30 ngày.
-  - Setup-token không có quyền đọc usage API, nên bridge lấy % quota cho các tài khoản này theo thứ tự: (1) tín hiệu passive từ request đi qua proxy nếu còn mới (< 30 phút); (2) một OAuth "usage reader" cùng email nằm trong `~/.cliproxy/auth` (có `refresh_token`, không nằm trong `accounts.json`, priority 1), được CLIProxy/Keeper refresh như OAuth thường; (3) khi reader chết, bridge gửi request Haiku 1 token bằng chính setup-token và đọc header `anthropic-ratelimit-unified-*`, tối đa 5 phút/lần.
+  - **OAuth (`/login`)** do CLIProxy tự gia hạn. Mốc 28 ngày của Keeper chỉ là ước tính vận hành. Trên node dùng cơ chế tích hợp của CLIProxy, giữ timer Keeper tắt để tránh hai tiến trình cùng xoay token.
+  - **Setup-token (`claude setup-token`)**: access token sống 1 năm, không có refresh token. Đặt token vào `access_token` của auth file, để trống `refresh_token`/`id_token`, đặt `expired` = ngày tạo + 365 ngày. Keeper chỉ cảnh báo khi được chạy riêng.
+  - Setup-token không có quyền đọc usage API, nên bridge lấy % quota cho các tài khoản này theo thứ tự: (1) tín hiệu passive từ request đi qua proxy nếu còn mới (< 30 phút); (2) một OAuth "usage reader" cùng email nằm trong `~/.cliproxy/auth` (có `refresh_token`, không nằm trong `accounts.json`, priority 1), được CLIProxy refresh như OAuth thường; (3) khi reader chết, bridge gửi request Haiku 1 token bằng chính setup-token và đọc header `anthropic-ratelimit-unified-*`, tối đa 5 phút/lần.
 - **Chế độ Antigravity thụ động (ACP-safe)**:
   - Mặc định bridge **không** gọi trực tiếp các endpoint nội bộ `cloudcode-pa.googleapis.com/v1internal:*` bằng OAuth token để tránh nguy cơ Google gắn cờ tài khoản; thay vào đó bridge đọc trạng thái credential, cooldown và `model_quotas` thụ động từ `/v8/management/credentials` (chỉ bật lại probe trực tiếp khi đặt `CLIPROXY_AGY_DIRECT_PROBE=1`).
+
+#### Phục hồi tệp cục bộ trong Keeper
+
+- Trình cài Linux giữ nguyên trạng thái timer hiện tại. Trên máy cài mới, timer vẫn tắt. Không chạy Keeper song song với cơ chế gia hạn của CLIProxy. Đường dẫn quản trị `/v0/management/auth-files/refresh` cũ cần được kiểm chứng riêng với phiên bản gateway trước khi cân nhắc bật. Chế độ `--check` vẫn đọc cấu hình và gọi Console API.
+- Vault chỉ tạo bản sao setup-token Claude có `refresh_token` bằng chuỗi rỗng, có email, không bị vô hiệu hóa và còn hạn trên 60 giây theo timestamp có múi giờ. Thư mục có quyền 0700 và tệp mới có quyền 0600. Vault giữ tối đa mười bản theo tên tệp khi ghi bản mới. Dữ liệu này vẫn là bí mật dạng rõ. Bản sao OAuth cũ không được dùng để phục hồi.
+- Chỉ sửa trường access token bị thiếu hoặc trống khi tệp đích còn nguyên thông tin nhận diện, trạng thái và hạn dùng trùng khớp bản sao. Duyệt từ mới đến cũ, bỏ qua bản hỏng, hết hạn hoặc không khớp. Tệp bị xóa, sai JSON, hết hạn, đã tạm dừng hoặc không rõ loại phải được kiểm tra riêng. Không phát lại refresh token cũ. Khi không xác định được quyền truy cập, đăng nhập lại qua luồng chính thức.
+- Keeper dùng khóa trên thư mục Vault, ghi tệp tạm cùng thư mục đích, kiểm tra lại dữ liệu rồi thay nguyên tử. Khóa chỉ đồng bộ các tiến trình cùng tuân thủ giao thức. Không thao tác đồng thời với trình sửa tệp bên ngoài.
+- Báo cáo tách `refreshed`, `skipped`, `restored` và `failed`. Một lượt gia hạn cần phản hồi thành công cùng tệp OAuth đúng tài khoản, còn hạn và có hạn mới tăng. Phục hồi tệp cục bộ chưa chứng minh được phiên hoạt động. Khi phục hồi, gặp lỗi hoặc không xác nhận được Console API, tiến trình thoát khác 0.
+- Kiểm thử bằng `python3 -IB -m unittest discover -s token-keeper` trên Linux có PyYAML. Bộ thử dùng thư mục tạm, tài khoản giả, API và thông báo giả. Không chạy script cài đặt để kiểm tra production.
 
 ### 3. Trải nghiệm Native macOS Menu Bar
 - **Giao diện chuẩn Apple**:
@@ -74,7 +83,7 @@
 ## 📦 Cách cài đặt nhanh
 
 ### Cách 1: Cài đặt tự động bằng 1 dòng lệnh (Khuyên dùng)
-Tự động nhận diện macOS (cài Orbiter Menubar + LaunchAgent) hoặc Linux (cài Backend Bridge + Token Keeper):
+Tự động nhận diện macOS (cài Orbiter Menubar + LaunchAgent) hoặc Linux (cài Backend Bridge và tệp Keeper, giữ nguyên trạng thái timer):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Tedydev-web/cliproxy-codexbar/main/install.sh | bash
@@ -160,7 +169,7 @@ cliproxy-codexbar/
 │   │   ├── main.py
 │   │   └── providers/               # Claude, Antigravity, System telemetry
 │   └── cliproxy-quota-bridge.service# File cấu hình systemd user unit
-├── token-keeper/                    # Multi-account proactive token keeper (4h cycle)
+├── token-keeper/                    # Legacy keeper, cài đặt không bật timer
 ├── client-macos/
 │   ├── Sources/
 │   │   └── OrbiterMenuBar.swift     # Mã nguồn Swift thuần (Single-file AppKit & SwiftUI)

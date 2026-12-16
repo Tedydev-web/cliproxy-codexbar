@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
-"""
-Token Keeper & Vault (Production-Grade v3 - Unified Suite)
-Maintains active OAuth sessions for Claude & Antigravity (Google CloudCode)
-- Autonomous atomic refresh via CLIProxy native Management API
-- Google OAuth auto-refresh: Proactive renewal if remaining lifetime < 20 minutes
-- 3-stage Exponential Backoff & Smart Retry on transient network drops
-- Sequential Staggering (2.0s) between accounts to protect endpoints
-- Self-Healing Integrity Guard: Automatic rollback from Vault on corrupted auth JSON
-"""
+"""Optional legacy keeper. CLIProxy handles production OAuth renewal."""
 
-import os
-import sys
-import glob
-import shutil
+import copy
 import datetime
+import fcntl
+import http.client
+import re
+import stat
+import tempfile
 import json
+import os
+import shutil
+import sys
 import time
 import subprocess
 import urllib.request
 import urllib.error
+from contextlib import contextmanager
+from pathlib import Path
+
 import yaml
 
 AUTH_DIR = os.path.expanduser("~/.cliproxy/auth")
@@ -53,74 +53,169 @@ def log(msg):
     except Exception:
         pass
 
-def validate_auth_file(filepath):
-    """Verify that the auth file is valid JSON and contains legitimate credentials."""
-    if not os.path.exists(filepath) or os.path.getsize(filepath) < 50:
-        return False
-    try:
-        with open(filepath, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        token = data.get("access_token") or data.get("refresh_token")
-        return bool(token and len(token) > 15)
-    except Exception:
-        return False
+MIN_TTL = 60
 
-def get_token_expiration_seconds_left(filepath):
-    """Return seconds remaining until expiration, or 0 if unknown/expired."""
+
+def unique_fields(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("Duplicate field")
+    return data
+
+
+def read_object(path):
+    """Accept a bounded regular file owned by this account. Never follow the leaf."""
     try:
-        with open(filepath, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        exp = data.get("expired")
-        if not exp:
-            return 0
-        exp_dt = datetime.datetime.fromisoformat(exp)
-        now_dt = datetime.datetime.now(exp_dt.tzinfo or datetime.timezone.utc)
-        return int((exp_dt - now_dt).total_seconds())
-    except Exception:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as src:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_nlink != 1 or info.st_size > 1024 * 1024):
+                return None
+            raw = src.read(1024 * 1024 + 1)
+            data = json.loads(raw, object_pairs_hook=unique_fields)
+            if len(raw) == info.st_size and isinstance(data, dict):
+                return data
+    except (OSError, ValueError, RecursionError):
+        pass
+    return None
+
+
+def expiry(data):
+    try:
+        dt = datetime.datetime.fromisoformat(data["expired"].replace("Z", "+00:00"))
+        return dt.timestamp() if dt.tzinfo is not None else 0
+    except (TypeError, KeyError, AttributeError, ValueError, OSError, OverflowError):
         return 0
 
-def backup_tokens():
-    """Create timestamped snapshots in Vault and keep 10 latest revisions per file."""
-    os.makedirs(BACKUP_VAULT, exist_ok=True)
-    token_files = glob.glob(os.path.join(AUTH_DIR, "*.json"))
-    today_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    backed_up = 0
-    
-    for tf in token_files:
-        if not validate_auth_file(tf):
-            continue
-        basename = os.path.basename(tf)
-        dest = os.path.join(BACKUP_VAULT, f"{basename}.{today_str}.bak")
-        try:
-            shutil.copy2(tf, dest)
-            backed_up += 1
-        except Exception as e:
-            log(f"Lỗi khi sao lưu {basename}: {e}")
-        
-    # Retention pruning: retain 10 latest snapshots per file
-    for tf in token_files:
-        basename = os.path.basename(tf)
-        file_backups = sorted(glob.glob(os.path.join(BACKUP_VAULT, f"{basename}.*.bak")))
-        if len(file_backups) > 10:
-            for old in file_backups[:-10]:
-                try:
-                    os.remove(old)
-                except OSError:
-                    pass
 
-    log(f"Vault Backup: Đã sao lưu thành công {backed_up} files token an toàn vào {BACKUP_VAULT}")
+def credential(value):
+    return isinstance(value, str) and len(value) > 15 and not any(c.isspace() for c in value)
+
+
+def usable(data):
+    return bool(data and data.get("disabled", False) is False and credential(data.get("access_token"))
+                and expiry(data) > time.time() + MIN_TTL)
+
+
+def setup(data):
+    # An absent refresh field in damaged OAuth JSON does not establish setup-token identity.
+    return bool(data and data.get("type") == "claude" and data.get("refresh_token") == ""
+                and not data.get("id_token") and data.get("disabled", False) is False
+                and isinstance(data.get("email"), str) and data["email"].strip())
+
+
+def allowed(filename):
+    if (not isinstance(filename, str) or not re.fullmatch(r"(claude|antigravity)-[^/\x00-\x1f]+\.json", filename)
+            or os.path.islink(AUTH_DIR) or os.path.islink(AUTH_PAUSED_DIR)
+            or os.path.lexists(os.path.join(AUTH_PAUSED_DIR, filename))):
+        return False
+    if not os.path.lexists(ACCOUNTS_FILE):
+        return True
+    try:
+        providers = read_object(ACCOUNTS_FILE)["providers"]
+        for name, provider in providers.items():
+            for key, info in provider.get("accounts", {}).items():
+                prefix = "antigravity" if name == "agy" else name
+                if info.get("tokenFile", f"{prefix}-{key}.json") == filename:
+                    if info.get("status", "active") != "active" or info.get("disabled"):
+                        return False
+        return True
+    except (TypeError, KeyError, AttributeError):
+        return False
+
+
+def atomic_write(path, data, guard):
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as out:
+            json.dump(data, out, allow_nan=False)
+            out.flush()
+            os.fsync(out.fileno())
+        if read_object(tmp) != data or not guard():
+            return False
+        os.replace(tmp, path)
+        return True
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def snapshots(vault, filename):
+    pattern = re.compile(re.escape(filename) + r"\.\d{8}_\d{6}\.bak")
+    return sorted(p for p in vault.iterdir() if pattern.fullmatch(p.name))
+
+
+@contextmanager
+def locked_vault():
+    vault = Path(BACKUP_VAULT)
+    vault.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(vault, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if os.fstat(fd).st_uid != os.geteuid():
+            raise PermissionError
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.fchmod(fd, 0o700)
+        yield vault
+    finally:
+        os.close(fd)
+
+
+def backup_tokens():
+    """Retain only eligible setup-token snapshots. Never archive rotating OAuth secrets."""
+    count = 0
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S")
+    try:
+        with locked_vault() as vault:
+            for path in Path(AUTH_DIR).glob("claude-*.json"):
+                if not allowed(path.name):
+                    continue
+                data = read_object(path)
+                if not setup(data) or not usable(data):
+                    continue
+                dest = vault / f"{path.name}.{stamp}.bak"
+                if not atomic_write(dest, data, lambda: allowed(path.name) and read_object(path) == data and usable(data)):
+                    return False
+                count += 1
+                for old in snapshots(vault, path.name)[:-10]:
+                    old.unlink()
+    except (OSError, ValueError, RecursionError):
+        log("Vault backup failed or busy.")
+        return False
+    log(f"Vault setup snapshots={count}")
+    return True
+
 
 def restore_latest_from_vault(filename):
-    """Self-healing: restore corrupted auth file from latest healthy snapshot in Vault."""
-    file_backups = sorted(glob.glob(os.path.join(BACKUP_VAULT, f"{filename}.*.bak")))
-    for bkp in reversed(file_backups):
-        if validate_auth_file(bkp):
-            dest = os.path.join(AUTH_DIR, filename)
-            shutil.copy2(bkp, dest)
-            log(f"[SELF-HEALING] Đã tự động phục hồi {filename} từ bản sao lưu Vault: {os.path.basename(bkp)}")
-            return True
-    log(f"[SELF-HEALING CẢNH BÁO] Không tìm thấy bản backup hợp lệ trong Vault cho {filename}")
+    """Repair only a missing setup access token with intact, matching metadata."""
+    if not allowed(filename) or not filename.startswith("claude-"):
+        return False
+    target = Path(AUTH_DIR) / filename
+    try:
+        with locked_vault() as vault:
+            current = read_object(target)
+            if (not setup(current) or current.get("access_token") not in ("", None)
+                    or expiry(current) <= time.time() + MIN_TTL):
+                return False
+            for path in reversed(snapshots(vault, filename)):
+                candidate = read_object(path)
+                if not setup(candidate) or not usable(candidate):
+                    continue
+                # Never roll back account settings, identity or the recorded expiry.
+                repaired = dict(current, access_token=candidate["access_token"])
+                if repaired != candidate:
+                    continue
+                def unchanged():
+                    return allowed(filename) and read_object(target) == current and usable(repaired)
+                if not atomic_write(target, repaired, unchanged):
+                    return False
+                if read_object(target) == repaired and usable(repaired):
+                    log("Setup file repaired locally. Provider authentication unverified.")
+                    return True
+                return False
+    except (OSError, ValueError, RecursionError):
+        log("Vault unavailable or busy. No recovery confirmed.")
     return False
+
 
 def notify_quarantine(filename, reason):
     """Notify user via Herdr and system notification when account is quarantined."""
@@ -153,18 +248,20 @@ def quarantine_account(filename, reason="OAuth token expired"):
     src = os.path.join(AUTH_DIR, filename)
     dst = os.path.join(AUTH_PAUSED_DIR, filename)
     
-    if os.path.exists(src):
-        try:
-            shutil.move(src, dst)
-            log(f"🚨 [AUTO-QUARANTINE] Đã chuyển {filename} sang {AUTH_PAUSED_DIR} (Lý do: {reason})")
-        except Exception as e:
-            log(f"Lỗi khi di chuyển file {filename} sang auth-paused: {e}")
+    if not allowed(filename) or not os.path.exists(src):
+        return
+    try:
+        os.rename(src, dst)
+        log(f"🚨 [AUTO-QUARANTINE] Đã chuyển {filename} sang {AUTH_PAUSED_DIR} (Lý do: {reason})")
+    except OSError:
+        log("Quarantine failed. Check account manually.")
+        return
 
     # Update accounts.json to remove from active drainOrder
     if os.path.exists(ACCOUNTS_FILE):
         try:
-            with open(ACCOUNTS_FILE, "r", encoding="utf-8") as f:
-                acc_data = json.load(f)
+            accounts_before = read_object(ACCOUNTS_FILE)
+            acc_data = copy.deepcopy(accounts_before)
             modified = False
             for prov in ("claude", "agy"):
                 prov_info = acc_data.get("providers", {}).get(prov, {})
@@ -172,87 +269,90 @@ def quarantine_account(filename, reason="OAuth token expired"):
                 accounts_dict = prov_info.get("accounts", {})
                 
                 for em, acc in list(accounts_dict.items()):
-                    if acc.get("tokenFile") == filename or filename == f"{prov}-{em}.json":
+                    prefix = "antigravity" if prov == "agy" else prov
+                    if acc.get("tokenFile", f"{prefix}-{em}.json") == filename:
                         acc["status"] = "paused"
+                        modified = True
                         if em in ordered_ids:
                             ordered_ids.remove(em)
-                            modified = True
             if modified:
-                tmp_path = ACCOUNTS_FILE + ".tmp"
-                with open(tmp_path, "w", encoding="utf-8") as f:
-                    json.dump(acc_data, f, indent=2)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(tmp_path, ACCOUNTS_FILE)
+                def unchanged():
+                    return not os.path.lexists(src) and read_object(ACCOUNTS_FILE) == accounts_before
+                if not atomic_write(Path(ACCOUNTS_FILE), acc_data, unchanged):
+                    raise ValueError("Concurrent account update")
                 log(f"[AUTO-QUARANTINE] Đã cập nhật accounts.json loại bỏ {filename} khỏi drainOrder.")
-        except Exception as e:
-            log(f"Lỗi cập nhật accounts.json khi cách ly: {e}")
+        except Exception:
+            log("Lỗi cập nhật accounts.json khi cách ly.")
 
     notify_quarantine(filename, reason)
 
+def oauth(data, filename):
+    return bool(data and data.get("type") == filename.split("-", 1)[0]
+                and data.get("disabled", False) is False and credential(data.get("refresh_token"))
+                and isinstance(data.get("email"), str) and data["email"].strip())
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def request_api(req, timeout):
+    # Do not forward management or console headers to a redirect target.
+    handlers = [NoRedirect()]
+    if req.host == f"127.0.0.1:{MGMT_PORT}":
+        handlers.append(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(*handlers).open(req, timeout=timeout)
+
+
 def refresh_single_account(filename, max_retries=3):
-    """Execute refresh for a single account with retry & exponential backoff."""
-    if not MANAGEMENT_SECRET:
-        log("CLIPROXY_MANAGEMENT_SECRET is not set (expected in ~/.cliproxy/bridge.env). Skipping refresh.")
+    """Only a newer, locally usable OAuth file counts as a completed renewal."""
+    if not MANAGEMENT_SECRET or not allowed(filename):
+        log("Refresh unavailable or account inactive.")
+        return False
+    path = Path(AUTH_DIR) / filename
+    before = read_object(path)
+    if not oauth(before, filename):
         return False
     url = f"http://127.0.0.1:{MGMT_PORT}/v0/management/auth-files/refresh"
-    backoffs = [2.0, 5.0, 10.0]
-    
     for attempt in range(max_retries):
+        if not allowed(filename) or read_object(path) != before:
+            log("Account changed during refresh. Stopping.")
+            return False
         try:
             req = urllib.request.Request(
-                url,
-                data=json.dumps({"name": filename}).encode("utf-8"),
-                headers={
-                    "Authorization": f"Bearer {MANAGEMENT_SECRET}",
-                    "Content-Type": "application/json"
-                }
-            )
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                if data.get("ok"):
-                    fpath = os.path.join(AUTH_DIR, filename)
-                    if not validate_auth_file(fpath):
-                        log(f"[CẢNH BÁO] File {filename} sau refresh không đạt chuẩn toàn vẹn. Kích hoạt Rollback...")
-                        restore_latest_from_vault(filename)
-                        return False
-                    
-                    meta = data.get("auth", {}).get("metadata", {})
-                    exp = meta.get("expired", "N/A")
-                    prov = data.get("auth", {}).get("provider", "oauth")
-                    log(f"✅ Làm mới token thành công cho [{prov.upper()}] {filename} | Hạn mới: {exp}")
+                url, data=json.dumps({"name": filename}).encode(),
+                headers={"Authorization": f"Bearer {MANAGEMENT_SECRET}", "Content-Type": "application/json"})
+            with request_api(req, timeout=10) as resp:
+                data = json.loads(resp.read(65536))
+            if isinstance(data, dict) and data.get("ok") is True:
+                after = read_object(path)
+                if (allowed(filename) and oauth(after, filename) and usable(after)
+                        and after["email"] == before["email"] and expiry(after) > expiry(before)):
                     return True
-                else:
-                    log(f"⚠️ Cảnh báo từ CLIProxy khi làm mới {filename} (Lần thử {attempt+1}/{max_retries}): {data}")
-        except urllib.error.HTTPError as e:
-            err_body = ""
-            try:
-                err_body = e.read().decode("utf-8", errors="ignore")
-            except Exception:
-                pass
-            unrecoverable = any(
-                kw in (err_body + " " + str(e)).lower()
-                for kw in ["invalid_grant", "refresh token expired", "token has expired", "revoked", "invalid_client", "401 oauth"]
-            )
-            if unrecoverable:
-                log(f"🚨 [UNRECOVERABLE] Lỗi OAuth không thể khôi phục cho {filename} (HTTP {e.code}): {err_body or e}")
-                quarantine_account(filename, reason=err_body or str(e))
+                log("Refresh response not confirmed on disk. Review account or reauthenticate.")
                 return False
-            log(f"⚠️ Lỗi HTTP từ CLIProxy khi làm mới {filename} (Lần thử {attempt+1}/{max_retries}): {e} {err_body}")
-        except (urllib.error.URLError, TimeoutError) as e:
-            log(f"⚠️ Kết nối CLIProxy tạm thời gián đoạn khi làm mới {filename} (Lần thử {attempt+1}/{max_retries}): {e}")
-        except Exception as e:
-            log(f"⚠️ Lỗi phát sinh khi làm mới {filename} (Lần thử {attempt+1}/{max_retries}): {e}")
-
-        if attempt < max_retries - 1:
-            delay = backoffs[attempt]
-            time.sleep(delay)
-
-    log(f"❌ THẤT BẠI: Không thể làm mới token cho {filename} sau {max_retries} lần thử.")
-    fpath = os.path.join(AUTH_DIR, filename)
-    if not validate_auth_file(fpath):
-        restore_latest_from_vault(filename)
+            log("Refresh rejected.")
+        except urllib.error.HTTPError as error:
+            log(f"Management HTTP {error.code}.")
+            with error:
+                try:
+                    body = json.loads(error.read(65536), object_pairs_hook=unique_fields)
+                except (OSError, http.client.HTTPException, ValueError, RecursionError):
+                    body = None
+            if error.code in (400, 401) and isinstance(body, dict) and body.get("error") == "invalid_grant":
+                if allowed(filename) and read_object(path) == before:
+                    quarantine_account(filename, reason="OAuth grant invalid")
+                return False
+            if 400 <= error.code < 500 and error.code != 429:
+                return False
+        except (OSError, ValueError, RecursionError, http.client.HTTPException):
+            log("Management connection or response invalid.")
+        if attempt + 1 < max_retries:
+            time.sleep((2, 5, 10)[min(2, attempt)])
+    log("Refresh not confirmed. No OAuth snapshot replayed.")
     return False
+
 
 def alert_herdr(title, body):
     try:
@@ -269,10 +369,11 @@ def check_setup_token_expiry(email, expired_str, now):
     try:
         exp_dt = datetime.datetime.fromisoformat(str(expired_str).replace("Z", "+00:00"))
     except ValueError:
-        log(f"⚠️ [SETUP-TOKEN] {email}: không đọc được trường expired ({expired_str!r}).")
+        log(f"⚠️ [SETUP-TOKEN] {email}: không đọc được trường expired.")
         return
     if exp_dt.tzinfo is None:
-        exp_dt = exp_dt.astimezone()
+        log("Setup expiry missing timezone.")
+        return
     days_left = (exp_dt - now).days
     if days_left <= 30:
         log(f"⚠️ [CẢNH BÁO KHẨN] {email}: setup-token còn {days_left} ngày là hết hạn (Hạn: {exp_dt.astimezone().strftime('%d/%m/%Y %H:%M')}). Cần tạo token mới bằng 'claude setup-token'!")
@@ -282,32 +383,24 @@ def check_30day_consent_lifecycle(verbose=False):
     """Monitor 30-day Anthropic consent ceiling and notify early (Day 25 alert)."""
     now = datetime.datetime.now(datetime.timezone.utc)
 
-    acc_data = {}
-    if os.path.exists(ACCOUNTS_FILE):
-        try:
-            with open(ACCOUNTS_FILE, "r", encoding="utf-8") as f:
-                acc_data = json.load(f)
-        except Exception:
-            pass
-            
-    claude_accs = acc_data.get("providers", {}).get("claude", {}).get("accounts", {})
-    
+    acc_data = read_object(ACCOUNTS_FILE) or {}
+    try:
+        claude_accs = acc_data.get("providers", {}).get("claude", {}).get("accounts", {})
+        if not isinstance(claude_accs, dict):
+            return
+    except AttributeError:
+        return
     for email, info in claude_accs.items():
-        if info.get("status") == "paused":
+        if not isinstance(info, dict) or info.get("status") == "paused":
             continue
         fn = info.get("tokenFile", f"claude-{email}.json")
-        fpath = os.path.join(AUTH_DIR, fn)
-        active = os.path.exists(fpath)
-
-        if active:
-            try:
-                with open(fpath, "r", encoding="utf-8") as f:
-                    file_data = json.load(f)
-                if not file_data.get("refresh_token"):
-                    check_setup_token_expiry(email, file_data.get("expired"), now)
-                    continue
-            except Exception:
-                pass
+        if not allowed(fn):
+            continue
+        file_data = read_object(Path(AUTH_DIR) / fn)
+        active = bool(file_data)
+        if active and not file_data.get("refresh_token"):
+            check_setup_token_expiry(email, file_data.get("expired"), now)
+            continue
 
         created_str = info.get("authorizedAt") or info.get("lastUsedAt") or info.get("createdAt")
         created_dt = None
@@ -317,7 +410,12 @@ def check_30day_consent_lifecycle(verbose=False):
             except Exception:
                 pass
 
-        rt_exp_dt = created_dt + datetime.timedelta(days=OAUTH_RT_LIFETIME_DAYS) if created_dt else None
+        if created_dt is None or created_dt.tzinfo is None:
+            continue
+        try:
+            rt_exp_dt = created_dt + datetime.timedelta(days=OAUTH_RT_LIFETIME_DAYS)
+        except OverflowError:
+            continue
 
         if rt_exp_dt:
             diff = rt_exp_dt - now
@@ -335,84 +433,83 @@ def check_30day_consent_lifecycle(verbose=False):
                 log(f"✅ [AN TOÀN] {email}: Còn {days_left} ngày {hours_left}h tới mốc {OAUTH_RT_LIFETIME_DAYS} ngày (Hạn: {rt_exp_dt.astimezone().strftime('%d/%m/%Y %H:%M')}).")
 
 def refresh_tokens():
-    """Trigger adaptive token refresh with anti-burst sequential staggering."""
-    all_files = sorted(glob.glob(os.path.join(AUTH_DIR, "*.json")))
-    target_files = [
-        f for f in all_files 
-        if os.path.basename(f).startswith("claude-") or os.path.basename(f).startswith("antigravity-")
-    ]
-    
-    if not target_files:
-        log("Không tìm thấy file token nào (Claude hoặc Antigravity) để làm mới.")
-        return
-
-    success_count = 0
-    total = len(target_files)
-    
-    for idx, fpath in enumerate(target_files):
-        fn = os.path.basename(fpath)
-        seconds_left = get_token_expiration_seconds_left(fpath)
-        
-        # Adaptive check to prevent RTR race conditions with CLIProxy's internal conductor:
-        if fn.startswith("claude-") and seconds_left > 7200:
-            h = seconds_left // 3600
-            m = (seconds_left % 3600) // 60
-            log(f"🛡️ [ADAPTIVE SKIP] {fn} còn {h}h{m}m hiệu lực. Bỏ qua refresh cưỡng bức để tránh xung đột RTR.")
-            success_count += 1
+    paths = sorted(p for p in Path(AUTH_DIR).glob("*.json")
+                   if p.name.startswith(("claude-", "antigravity-")))
+    if not paths:
+        log("No token files found.")
+        return False
+    refreshed = skipped = restored = failed = attempted = 0
+    for path in paths:
+        fn = path.name
+        if not allowed(fn):
+            failed += 1
             continue
+        data = read_object(path)
+        threshold = 7200 if fn.startswith("claude-") else 1200
+        if fn.startswith("claude-") and setup(data):
+            if usable(data):
+                skipped += 1
+            elif restore_latest_from_vault(fn):
+                restored += 1
+            else:
+                failed += 1
+        elif not oauth(data, fn):
+            failed += 1
+        elif usable(data) and expiry(data) - time.time() > threshold:
+            skipped += 1
+        else:
+            if attempted:
+                time.sleep(2)
+            attempted += 1
+            if refresh_single_account(fn):
+                refreshed += 1
+            else:
+                failed += 1
+    log(f"refreshed={refreshed} skipped={skipped} restored={restored} failed={failed}")
+    if failed or restored:
+        log("Review credentials or reauthenticate. Local repair does not confirm provider access.")
+    return not (failed or restored)
 
-        if fn.startswith("antigravity-") and seconds_left > 1200:
-            m = seconds_left // 60
-            log(f"🛡️ [ADAPTIVE SKIP] {fn} còn {m}m hiệu lực. Bỏ qua refresh cưỡng bức.")
-            success_count += 1
-            continue
-
-        if refresh_single_account(fn):
-            success_count += 1
-            
-        # Stagger delay: 2.0s pause between accounts
-        if idx < total - 1:
-            time.sleep(2.0)
-
-    log(f"Hoàn tất chu trình Adaptive Refresh: {success_count}/{total} tài khoản an toàn.")
-
-CONSOLE_API_KEY = load_console_api_key()
 
 def check_capi_health():
     """Probe Anthropic Console Direct API (capi) with zero token spend."""
-    if not CONSOLE_API_KEY:
+    console_key = load_console_api_key()
+    if not console_key:
         log("🚨 [CAPI CẢNH BÁO] Không tìm thấy Console API Key trong config.yaml!")
         return False
     url = "https://api.anthropic.com/v1/models"
     headers = {
-        "x-api-key": CONSOLE_API_KEY,
+        "x-api-key": console_key,
         "anthropic-version": "2023-06-01",
         "User-Agent": "Claude-Token-Keeper/3.0"
     }
     req = urllib.request.Request(url, headers=headers, method="GET")
     start = time.time()
     try:
-        with urllib.request.urlopen(req, timeout=4.0) as resp:
+        with request_api(req, timeout=4.0) as resp:
             elapsed_ms = int((time.time() - start) * 1000)
             data = json.loads(resp.read().decode("utf-8"))
-            models_cnt = len(data.get("data", []))
+            if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+                log("Unexpected Console response.")
+                return False
+            models_cnt = len(data["data"])
             log(f"🔑 [CAPI HEALTH] ✅ Console API Key hợp lệ ({elapsed_ms}ms, {models_cnt} models trực tuyến).")
             return True
     except urllib.error.HTTPError as e:
-        elapsed_ms = int((time.time() - start) * 1000)
-        log(f"🚨 [CAPI CẢNH BÁO] Console API Key thất bại: HTTP {e.code} ({e.reason})!")
+        e.close()
+        log(f"🚨 [CAPI CẢNH BÁO] Console API Key thất bại: HTTP {e.code}!")
         try:
             subprocess.run([
                 "herdr", "notification", "show",
                 "Cảnh báo Console API (CAPI)",
-                "--body", f"Khóa Console API Key gặp lỗi HTTP {e.code}: {e.reason}. Hãy kiểm tra tài khoản Anthropic Console.",
+                "--body", f"Khóa Console API Key gặp lỗi HTTP {e.code}. Hãy kiểm tra tài khoản Anthropic Console.",
                 "--sound", "alert"
             ], timeout=4, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception:
             pass
         return False
-    except Exception as e:
-        log(f"⚠️ [CAPI CẢNH BÁO] Không thể kết nối tới api.anthropic.com: {e}")
+    except Exception:
+        log("⚠️ [CAPI CẢNH BÁO] Không thể kết nối tới api.anthropic.com.")
         return False
 
 def main():
@@ -420,15 +517,17 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] in ("--check", "check", "status", "-s"):
         log("=== Báo cáo Vòng đời OAuth & Sức khỏe Token ===")
         check_30day_consent_lifecycle(verbose=True)
-        check_capi_health()
-        return
+        return int(not check_capi_health())
 
     log("=== Bắt đầu chu trình Token Keeper & Vault (Adaptive Production Suite) ===")
-    backup_tokens()
+    backed_up = backup_tokens()
     check_30day_consent_lifecycle()
-    refresh_tokens()
-    check_capi_health()
+    refreshed = refresh_tokens()
+    healthy = check_capi_health()
     log("=== Hoàn tất chu trình Token Keeper ===")
 
+    return int(not (backed_up and refreshed and healthy))
+
+
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

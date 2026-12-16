@@ -19,11 +19,6 @@ echo "[2/3] Cài đặt systemd service và timer..."
 cp "${SCRIPT_DIR}/claude-token-keeper.service" "${SYSTEMD_USER_DIR}/claude-token-keeper.service"
 cp "${SCRIPT_DIR}/claude-token-keeper.timer" "${SYSTEMD_USER_DIR}/claude-token-keeper.timer"
 
-# 3. Kích hoạt timer
-echo "[3/3] Kích hoạt và khởi động timer..."
+# CLIProxy manages OAuth in production. Installation preserves existing timer state.
 systemctl --user daemon-reload
-systemctl --user enable --now claude-token-keeper.timer
-
-echo "✅ Claude Token Keeper đã được thiết lập thành công!"
-echo "   - Timer Status:"
-systemctl --user status claude-token-keeper.timer --no-pager
+echo "Đã cài Token Keeper. Giữ nguyên trạng thái timer, CLIProxy tự quản lý OAuth."
