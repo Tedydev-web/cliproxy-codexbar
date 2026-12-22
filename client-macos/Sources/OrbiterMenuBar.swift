@@ -1,8 +1,73 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Menu Hosting View
-final class MenuHostingView<Content: View>: NSHostingView<Content> {
+struct MenuGlassContainer<Content: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @ObservedObject var state: QuotaState
+    let commands: [StatusMenuCommand]
+    let onCommand: (StatusMenuCommand) -> Void
+    let content: Content
+
+    init(state: QuotaState, commands: [StatusMenuCommand], onCommand: @escaping (StatusMenuCommand) -> Void, @ViewBuilder content: () -> Content) {
+        self.state = state
+        self.commands = commands
+        self.onCommand = onCommand
+        self.content = content()
+    }
+
+    var body: some View {
+        VStack(spacing: 2) {
+            content
+
+            VStack(spacing: 0) {
+                Divider().padding(.bottom, 4)
+
+                ForEach(commands, id: \.title) { command in
+                    Button {
+                        onCommand(command)
+                    } label: {
+                        HStack(spacing: 8) {
+                            ZStack {
+                                Image(systemName: command.symbol)
+                                    .opacity(command.keepsMenuOpen && state.isRefreshingQuota ? 0 : 1)
+                                if command.keepsMenuOpen && state.isRefreshingQuota {
+                                    ProgressView().controlSize(.small)
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                            .frame(width: 16, height: 16)
+                            Text(command.keepsMenuOpen && state.isRefreshingQuota ? "Đang làm mới…" : command.title)
+                            Spacer(minLength: 8)
+                            if !command.key.isEmpty {
+                                Text("⌘\(command.key.uppercased())")
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                        .font(.system(size: 13))
+                        .padding(.vertical, 4)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(command.keepsMenuOpen && state.isRefreshingQuota)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.bottom, 4)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .background(colorScheme == .light ? Color.white.opacity(reduceTransparency ? 1 : 0.80) : Color(white: 0.13, opacity: reduceTransparency ? 1 : 0.86))
+    }
+}
+
+struct StatusMenuCommand {
+    let title: String
+    let symbol: String
+    let key: String
+    let action: Selector
+    var keepsMenuOpen = false
 }
 
 // MARK: - CodexBar Reset Time & Timestamp Formatter
@@ -55,15 +120,190 @@ func formatResetWithEst(raw: String) -> String {
 }
 
 
+func parseResetSeconds(raw: String) -> Double? {
+    var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleaned.isEmpty, cleaned != "-" else { return nil }
+    cleaned = cleaned.replacingOccurrences(of: "Đặt lại sau ", with: "")
+    cleaned = cleaned.replacingOccurrences(of: "Đặt lại ", with: "")
+    cleaned = cleaned.replacingOccurrences(of: "Đặt lại: ", with: "")
+    cleaned = cleaned.replacingOccurrences(of: "Resets in ", with: "")
+    cleaned = cleaned.replacingOccurrences(of: "Hồi sau ", with: "")
+    cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleaned.isEmpty, cleaned != "-" else { return nil }
+    var totalSeconds: Double = 0
+    for part in cleaned.components(separatedBy: " ") {
+        let p = part.trimmingCharacters(in: .whitespacesAndNewlines)
+        if p.hasSuffix("d"), let num = Double(p.dropLast()) {
+            totalSeconds += num * 86400
+        } else if p.hasSuffix("h"), let num = Double(p.dropLast()) {
+            totalSeconds += num * 3600
+        } else if p.hasSuffix("m"), let num = Double(p.dropLast()) {
+            totalSeconds += num * 60
+        } else if p.hasSuffix("s"), let num = Double(p.dropLast()) {
+            totalSeconds += num
+        }
+    }
+    return totalSeconds > 0 ? totalSeconds : nil
+}
+
+struct WindowPaceInfo {
+    let markerPercent: Double
+    let isOverPace: Bool
+    let summaryText: String
+}
+
+func computeWindowPace(usedPercent: Int, resetRaw: String, windowSeconds: Double, isUsedMode: Bool) -> WindowPaceInfo? {
+    guard windowSeconds > 0, let remainingSec = parseResetSeconds(raw: resetRaw) else { return nil }
+    let elapsedSec = max(0, min(windowSeconds, windowSeconds - remainingSec))
+    let expectedUsed = (elapsedSec / windowSeconds) * 100.0
+    guard expectedUsed >= 2.0 && expectedUsed <= 99.0 else { return nil }
+    let diff = Double(usedPercent) - expectedUsed
+    let isOver = diff > 3.0
+    let deltaInt = Int(abs(diff).rounded())
+    let summary: String
+    if usedPercent >= 100 {
+        summary = "Đã chạm giới hạn chu kỳ"
+    } else if isOver {
+        summary = "Đốt nhanh hơn nhịp +\(deltaInt)% · dự kiến \(Int(expectedUsed.rounded()))%"
+    } else if diff < -3.0 {
+        summary = "Dư \(deltaInt)% so với tiến độ · dự kiến \(Int(expectedUsed.rounded()))%"
+    } else {
+        summary = "Đúng nhịp sử dụng · mốc \(Int(expectedUsed.rounded()))%"
+    }
+    let marker = isUsedMode ? expectedUsed : max(0, 100.0 - expectedUsed)
+    return WindowPaceInfo(markerPercent: marker, isOverPace: isOver, summaryText: summary)
+}
+
+struct ResetCreditsInfo: Equatable {
+    let availableCount: Int
+    let usableNow: Bool
+    let program: String
+    let nextExpiresAt: String
+    let nextExpiresText: String
+    let firstCreditId: String
+    let label: String
+
+    static func parse(_ dict: [String: Any]?) -> ResetCreditsInfo? {
+        guard let d = dict else { return nil }
+        let count = d["available_count"] as? Int ?? 0
+        guard count > 0 else { return nil }
+        let items = d["items"] as? [[String: Any]] ?? []
+        let first = items.first
+        return ResetCreditsInfo(
+            availableCount: count,
+            usableNow: d["usable_now"] as? Bool ?? true,
+            program: d["program"] as? String ?? (first?["program"] as? String ?? ""),
+            nextExpiresAt: d["next_expires_at"] as? String ?? "",
+            nextExpiresText: d["next_expires_text"] as? String ?? "",
+            firstCreditId: first?["id"] as? String ?? "",
+            label: first?["label"] as? String ?? "Reset giới hạn"
+        )
+    }
+
+    var programDisplayName: String {
+        switch program {
+        case "codex": return "Codex Limit Reset Credit"
+        case "cedar_ember": return "Claude Limit Reset Credit (cedar_ember)"
+        case "juniper_tide": return "Claude Reset phiên 5h (juniper_tide)"
+        default: return label
+        }
+    }
+
+    var expirySummary: String {
+        if nextExpiresText.isEmpty { return "Không hạn dùng" }
+        return "Hết hạn sau \(nextExpiresText)"
+    }
+}
+
+struct LimitResetCreditsRow: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let credits: ResetCreditsInfo
+    let tint: Color
+    let onUse: () -> Void
+
+    private var buttonBg: Color {
+        self.colorScheme == .light
+            ? Color(red: 196/255, green: 79/255, blue: 42/255)
+            : self.tint
+    }
+
+    private var cardBg: Color {
+        self.colorScheme == .light
+            ? Color(red: 196/255, green: 79/255, blue: 42/255).opacity(0.08)
+            : Color.white.opacity(0.08)
+    }
+
+    private var cardBorder: Color {
+        self.colorScheme == .light
+            ? Color(red: 196/255, green: 79/255, blue: 42/255).opacity(0.24)
+            : Color.white.opacity(0.16)
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.counterclockwise.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(self.buttonBg)
+                    Text("Limit Reset Credits")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.primary)
+                }
+                HStack(spacing: 6) {
+                    Text("\(self.credits.availableCount) khả dụng")
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.primary)
+                    Text("·")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 3) {
+                        Image(systemName: "clock")
+                            .font(.system(size: 9))
+                        Text(self.credits.expirySummary)
+                            .font(.caption.monospacedDigit())
+                    }
+                    .foregroundStyle(self.colorScheme == .light ? Color.black.opacity(0.68) : Color.secondary)
+                    .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 6)
+            Button(action: self.onUse) {
+                Text("Dùng Reset")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(self.buttonBg))
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 7)
+                .fill(self.cardBg)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7)
+                        .strokeBorder(self.cardBorder, lineWidth: 0.75)
+                )
+        )
+    }
+}
+
 // MARK: - Exact Progress Bar from CodexBar (UsageProgressBar.swift)
 struct UsageProgressBar: View {
+    @Environment(\.colorScheme) private var colorScheme
     let percent: Double
     let tint: Color
     var warningMarkerPercents: [Double] = [33.33, 66.66]
     var accentPaceMarker: Double? = nil
+    var paceIsOver: Bool = false
     var height: CGFloat = 6
     
     var body: some View {
+        let isLight = self.colorScheme == .light
         Canvas { context, size in
             let cornerRadius = size.height / 2
             let cornerSize = CGSize(width: cornerRadius, height: cornerRadius)
@@ -73,7 +313,8 @@ struct UsageProgressBar: View {
             
             // 1. Background Track
             let trackPath = Path { p in p.addRoundedRect(in: rect, cornerSize: cornerSize) }
-            context.fill(trackPath, with: .color(Color(white: 0.28, opacity: 0.6)))
+            let trackColor = isLight ? Color.black.opacity(0.14) : Color(white: 0.28, opacity: 0.6)
+            context.fill(trackPath, with: .color(trackColor))
             
             // 2. Main Fill
             let clamped = max(0.0, min(100.0, self.percent))
@@ -85,17 +326,22 @@ struct UsageProgressBar: View {
             }
             
             // 3. Hairline Punch Dividers (2px subtle tick cuts)
+            let punchColor = isLight ? Color.white.opacity(0.75) : Color(white: 0.12, opacity: 0.95)
             for markerPct in self.warningMarkerPercents {
                 let mx = (size.width * CGFloat(markerPct / 100.0)).rounded()
                 let punchRect = CGRect(x: mx - 1.0, y: 0, width: 2.0, height: size.height)
-                context.fill(Path(punchRect), with: .color(Color(white: 0.12, opacity: 0.95)))
+                context.fill(Path(punchRect), with: .color(punchColor))
             }
             
             // 4. Pace indicator tick (green hairline marker)
             if let pacePct = self.accentPaceMarker {
-                let px = (size.width * CGFloat(pacePct / 100.0)).rounded()
+                let clampedPace = max(0.0, min(100.0, pacePct))
+                let px = (size.width * CGFloat(clampedPace / 100.0)).rounded()
                 let paceRect = CGRect(x: px - 1.0, y: 0, width: 2.5, height: size.height)
-                context.fill(Path(paceRect), with: .color(Color(red: 52/255, green: 199/255, blue: 89/255)))
+                let paceColor = self.paceIsOver
+                    ? Color(red: 220/255, green: 38/255, blue: 38/255)
+                    : Color(red: 22/255, green: 163/255, blue: 74/255)
+                context.fill(Path(paceRect), with: .color(paceColor))
             }
         }
         .frame(height: self.height)
@@ -110,26 +356,50 @@ struct MetricRow: View {
     let tint: Color
     var paceText: String? = nil
     var paceMarker: Double? = nil
+    var paceIsOver: Bool = false
     
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(self.title)
-                    .font(.body)
-                    .fontWeight(.medium)
-                    .foregroundStyle(.primary)
-                Spacer()
-                if let resetText = self.resetText {
-                    Text(resetText)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+            if let resetText = self.resetText, !resetText.isEmpty {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(self.title)
+                            .font(.body.weight(.medium).monospacedDigit())
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 8)
+                        Text(resetText)
+                            .font(.footnote.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(self.title)
+                            .font(.body.weight(.medium).monospacedDigit())
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text(resetText)
+                            .font(.footnote.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                    }
                 }
+            } else {
+                Text(self.title)
+                    .font(.body.weight(.medium).monospacedDigit())
+                    .foregroundStyle(.primary)
             }
-            UsageProgressBar(percent: self.percent, tint: self.tint, accentPaceMarker: self.paceMarker)
-            if let pace = self.paceText {
+            UsageProgressBar(
+                percent: self.percent,
+                tint: self.tint,
+                accentPaceMarker: self.paceMarker,
+                paceIsOver: self.paceIsOver
+            )
+            if let pace = self.paceText, !pace.isEmpty {
                 Text(pace)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(self.paceIsOver ? Color(nsColor: .systemOrange) : Color.secondary)
                     .lineLimit(1)
             }
         }
@@ -300,6 +570,10 @@ struct AgyAccountItem: Identifiable {
     var isAvailable: Bool = true
     var isProbeError: Bool = false
     var errorHint: String = ""
+    var inCooldown: Bool = false
+    var cooldownRemaining: String = ""
+    var cooldownSummary: String = ""
+    var authIndex: String = ""
     var gemini5hRemaining: Int = 100
     var gemini5hUsed: Int = 0
     var gemini5hReset: String = ""
@@ -328,12 +602,17 @@ struct CodexAccountItem: Identifiable {
     var quotaLoaded: Bool = false
     var isProbeError: Bool = false
     var errorHint: String = ""
+    var inCooldown: Bool = false
+    var cooldownRemaining: String = ""
+    var cooldownSummary: String = ""
+    var authIndex: String = ""
     var used5h: Int = 0
     var remaining5h: Int = 100
     var reset5h: String = ""
     var usedWeekly: Int = 0
     var remainingWeekly: Int = 100
     var resetWeekly: String = ""
+    var resetCredits: ResetCreditsInfo? = nil
 
     func quotaCells(isUsedMode: Bool) -> [QuotaCell] {
         guard !isPaused && !disabled && quotaLoaded else { return [] }
@@ -355,6 +634,11 @@ struct RouteRow: Identifiable {
     var isConsole: Bool = false
     var unavailableLabel: String = "Hết hạn"
     var probeErrorLabel: String = "429"
+    var cooldownLabel: String? = nil
+    var cooldownSummary: String = ""
+    var authIndex: String = ""
+    var resetCredits: ResetCreditsInfo? = nil
+    var isBestBackup: Bool = false
     var statusText: String? = nil
     var title: String? = nil
     var badge: String? = nil
@@ -378,17 +662,45 @@ struct CompactAccountRowView: View {
     var onToggleEnabled: (() -> Void)? = nil
     var onUpdateSetupToken: (() -> Void)? = nil
     var onReauthOAuth: (() -> Void)? = nil
+    var onResetCooldown: (() -> Void)? = nil
+    var onUseResetCredit: (() -> Void)? = nil
     var extraMenuTitle: String? = nil
     var onExtraMenu: (() -> Void)? = nil
     var unavailableLabel: String = "Hết hạn"
     var probeErrorLabel: String = "429"
+    var cooldownLabel: String? = nil
+    var resetCredits: ResetCreditsInfo? = nil
+    var isBestBackup: Bool = false
     var statusText: String? = nil
     var title: String? = nil
     var badge: String? = nil
     var helpText: String? = nil
+    var readingCaption: String? = nil
+    var allowsIdentityCopy = true
     var accentTint: Color = Color(red: 218/255, green: 119/255, blue: 86/255)
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var isHovered: Bool = false
+
+    private var isLight: Bool { self.colorScheme == .light }
+    private var badgeFg: Color { self.isLight ? Color.black.opacity(0.70) : Color.secondary }
+    private var badgeBg: Color { self.isLight ? Color.black.opacity(0.08) : Color.white.opacity(0.12) }
+    private var warningFg: Color { self.isLight ? Color(red: 180/255, green: 72/255, blue: 0/255) : Color(nsColor: .systemOrange) }
+    private var unavailableFg: Color { self.isLight ? Color(red: 185/255, green: 28/255, blue: 28/255) : Color(nsColor: .systemRed) }
+    private var readyFg: Color { self.isLight ? Color(red: 21/255, green: 128/255, blue: 61/255) : Color(nsColor: .systemGreen) }
+    private var resetBtnFill: Color { self.isLight ? Color(red: 196/255, green: 79/255, blue: 42/255) : self.accentTint }
+    private var cooldownBtnFill: Color { self.isLight ? Color.white.opacity(0.92) : Color.white.opacity(0.12) }
+    private var cooldownBtnBorder: Color { self.isLight ? Color.black.opacity(0.22) : Color.white.opacity(0.22) }
+    private var rowCardFill: Color {
+        self.isLight
+            ? (self.isCurrent ? Color.black.opacity(0.055) : Color.clear)
+            : (self.isCurrent ? Color.white.opacity(0.09) : Color.clear)
+    }
+    private var rowCardBorder: Color {
+        self.isLight
+            ? (self.isCurrent ? Color.black.opacity(0.10) : Color.clear)
+            : (self.isCurrent ? Color.white.opacity(0.14) : Color.clear)
+    }
 
     static func shortIdentity(_ value: String) -> String {
         guard let at = value.firstIndex(of: "@") else { return value }
@@ -428,14 +740,24 @@ struct CompactAccountRowView: View {
                 if onUpdateSetupToken == nil { Divider() }
                 Button("Đăng nhập lại OAuth…", action: onReauthOAuth)
             }
+            if let onResetCooldown = onResetCooldown {
+                Divider()
+                Button("Xóa cooldown trên node", action: onResetCooldown)
+            }
+            if let onUseResetCredit = onUseResetCredit, let rc = resetCredits {
+                Divider()
+                Button("Dùng Limit Reset Credit (\(rc.availableCount))…", action: onUseResetCredit)
+            }
             if let extraTitle = extraMenuTitle, let onExtra = onExtraMenu {
                 if onUpdateSetupToken == nil && onReauthOAuth == nil { Divider() }
                 Button(extraTitle, action: onExtra)
             }
-            Divider()
-            Button("Copy email") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(self.email, forType: .string)
+            if allowsIdentityCopy {
+                Divider()
+                Button("Copy email") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(self.email, forType: .string)
+                }
             }
         }
     }
@@ -472,71 +794,158 @@ struct CompactAccountRowView: View {
                 }
             }
             
-            // 2. Native CodexBar Style Account Row
-            Button(action: onSwitch) {
-                VStack(alignment: .leading, spacing: 2) {
-                    // Line 1: Identity & Headroom / Status (CodexBar MenuCardCompactAccountRow layout)
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(self.title ?? Self.shortIdentity(self.email))
-                            .font(.system(size: 11.5, weight: self.isCurrent ? .semibold : .regular))
-                            .foregroundStyle(self.isCurrent ? Color.primary : (self.isAvailable ? Color.primary.opacity(0.88) : Color.secondary))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+            VStack(alignment: .leading, spacing: 2) {
+                Button(action: onSwitch) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text(self.title ?? Self.shortIdentity(self.email))
+                                .font(.system(size: 11.5, weight: self.isCurrent ? .semibold : .medium))
+                                .foregroundStyle(self.isDisabled ? Color.secondary : Color.primary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
 
-                        if let badge = self.badge, !badge.isEmpty {
-                            Text(badge)
-                                .font(.system(size: 8.5, weight: .semibold))
-                                .foregroundStyle(Color.secondary)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(Capsule().fill(Color.white.opacity(0.10)))
+                            if self.isBestBackup && !self.isCurrent {
+                                Image(systemName: "star.fill")
+                                    .font(.system(size: 8.5))
+                                    .foregroundStyle(Color(red: 202/255, green: 138/255, blue: 4/255))
+                            }
+
+                            if let badge = self.badge, !badge.isEmpty {
+                                Text(badge)
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .foregroundStyle(self.badgeFg)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Capsule().fill(self.badgeBg))
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            }
+
+                            Spacer(minLength: 6)
+
+                            if self.isProbeError {
+                                HStack(spacing: 2) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .font(.system(size: 8))
+                                    Text(self.probeErrorLabel)
+                                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                }
+                                .foregroundStyle(self.warningFg)
                                 .lineLimit(1)
                                 .fixedSize()
-                        }
-                        
-                        Spacer(minLength: 8)
-                        
-                        if self.isProbeError {
-                            HStack(spacing: 2) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.system(size: 8))
-                                Text(self.probeErrorLabel)
-                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            } else if let cooldown = self.cooldownLabel, !cooldown.isEmpty {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "clock.badge.exclamationmark")
+                                        .font(.system(size: 8.5, weight: .semibold))
+                                    Text(cooldown)
+                                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                }
+                                .foregroundStyle(self.warningFg)
+                                .lineLimit(1)
+                                .fixedSize()
+                            } else if !self.isAvailable {
+                                Text(self.unavailableLabel)
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(self.unavailableFg)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            } else if let statusText = self.statusText {
+                                Text(statusText)
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(self.isCurrent ? Color.accentColor : self.readyFg)
+                                    .lineLimit(1)
+                                    .fixedSize()
                             }
-                            .foregroundStyle(Color(nsColor: .systemOrange))
-                        } else if !self.isAvailable {
-                            Text(self.unavailableLabel)
-                                .font(.system(size: 9.5, weight: .medium))
-                                .foregroundStyle(Color(nsColor: .systemRed))
-                        } else if let statusText = self.statusText {
-                            Text(statusText)
-                                .font(.system(size: 9.5, weight: .medium))
-                                .foregroundStyle(self.isCurrent ? Color.accentColor : Color(nsColor: .systemGreen))
+                        }
+
+                        if !self.cells.isEmpty {
+                            QuotaCellsView(cells: self.cells, brand: self.accentTint)
+                                .padding(.top, 3)
+                        } else {
+                            Text(self.subDetails)
+                                .font(.footnote)
+                                .foregroundStyle(self.isProbeError ? self.warningFg : self.badgeFg)
+                                .lineLimit(1)
+                        }
+                        if let readingCaption {
+                            Text(readingCaption)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
-                    
-                    if !self.cells.isEmpty {
-                        QuotaCellsView(cells: self.cells, brand: self.accentTint)
-                            .padding(.top, 3)
-                    } else {
-                        Text(self.subDetails)
-                            .font(.footnote)
-                            .foregroundStyle(self.isProbeError ? Color(nsColor: .systemOrange) : Color.secondary)
-                            .lineLimit(1)
-                    }
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(
-                    RoundedRectangle(cornerRadius: 4)
-                        .fill(self.isHovered ? Color.white.opacity(0.06) : (self.isCurrent ? Color.white.opacity(0.03) : Color.clear))
-                )
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+
+                self.actionBar
             }
-            .buttonStyle(.plain)
-            .onHover { h in self.isHovered = h }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 7)
+                    .fill(self.rowCardFill)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7)
+                            .strokeBorder(self.rowCardBorder, lineWidth: 0.75)
+                    )
+            )
         }
         .padding(.vertical, 1)
+    }
+
+    @ViewBuilder
+    private var actionBar: some View {
+        if self.onResetCooldown != nil || (self.resetCredits != nil && self.onUseResetCredit != nil) {
+            HStack(spacing: 6) {
+                if let rc = self.resetCredits, let onUseResetCredit = self.onUseResetCredit {
+                    Button(action: onUseResetCredit) {
+                        HStack(spacing: 3) {
+                            Image(systemName: "arrow.counterclockwise")
+                                .font(.system(size: 8.5, weight: .bold))
+                            Text("Dùng Reset ×\(rc.availableCount)")
+                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2.5)
+                        .background(Capsule().fill(self.resetBtnFill))
+                    }
+                    .buttonStyle(.plain)
+                    .lineLimit(1)
+                    .fixedSize()
+                }
+
+                if let onResetCooldown = self.onResetCooldown {
+                    Button(action: onResetCooldown) {
+                        HStack(spacing: 3) {
+                            Image(systemName: "clock.arrow.circlepath")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(self.warningFg)
+                            Text("Xóa cooldown")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(.primary)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2.5)
+                        .background(
+                            Capsule()
+                                .fill(self.cooldownBtnFill)
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(self.cooldownBtnBorder, lineWidth: 0.75)
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .lineLimit(1)
+                    .fixedSize()
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(.top, 5)
+        }
     }
 }
 
@@ -604,6 +1013,11 @@ struct PoolAccountItem: Identifiable {
     var isPaused: Bool = false
     var scoped: [ScopedQuota] = []
     var has5hLimit: Bool = true
+    var inCooldown: Bool = false
+    var cooldownRemaining: String = ""
+    var cooldownSummary: String = ""
+    var authIndex: String = ""
+    var resetCredits: ResetCreditsInfo? = nil
 
     var scopedSummary: String {
         scoped.isEmpty ? "" : " · " + scoped.map { "\($0.model): \($0.used)%" }.joined(separator: " · ")
@@ -774,7 +1188,7 @@ struct ClaudeFullCardView: View {
                             .fontWeight(.semibold)
                     }
                     Spacer()
-                    Text(self.state.claudeEmail)
+                    Text(self.state.displayAccount(self.state.claudeEmail, provider: .claude))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -786,7 +1200,7 @@ struct ClaudeFullCardView: View {
                             .font(.footnote)
                             .foregroundColor(Color.blue)
                     } else {
-                        Text(self.state.lastQuotaFetchAgoText)
+                        Text(self.state.quotaCaption(.claude, account: self.state.claudeEmail))
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
@@ -802,18 +1216,21 @@ struct ClaudeFullCardView: View {
             // 2. Active Account Quota Metrics
             VStack(alignment: .leading, spacing: 11) {
                 let isUsedMode = self.state.quotaDisplayMode == "used"
+                let claudeBrand = Color(red: 218/255, green: 119/255, blue: 86/255)
                 if self.state.claudeHas5h {
                     let c5hVal = isUsedMode ? self.state.claude5h : max(0, 100 - self.state.claude5h)
                     let c5hTitle = isUsedMode ? "Phiên 5h: \(c5hVal)% đã dùng" : "Phiên 5h: \(c5hVal)% còn lại"
-                    let c5hPace = isUsedMode ? "Còn \(self.state.claudePaceReserve)% trong phiên này" : "Đã dùng \(self.state.claude5h)%"
+                    let c5hPaceInfo = computeWindowPace(usedPercent: self.state.claude5h, resetRaw: self.state.claude5hReset, windowSeconds: 18_000, isUsedMode: isUsedMode)
+                    let c5hPace = c5hPaceInfo?.summaryText ?? (isUsedMode ? "Còn \(self.state.claudePaceReserve)% trong phiên này" : "Đã dùng \(self.state.claude5h)%")
 
                     MetricRow(
                         title: c5hTitle,
                         percent: Double(c5hVal),
                         resetText: formatResetWithEst(raw: self.state.claude5hReset),
-                        tint: Color(red: 218/255, green: 119/255, blue: 86/255),
+                        tint: claudeBrand,
                         paceText: c5hPace,
-                        paceMarker: isUsedMode ? Double(self.state.claudePaceReserve) : nil
+                        paceMarker: c5hPaceInfo?.markerPercent,
+                        paceIsOver: c5hPaceInfo?.isOverPace ?? false
                     )
                 } else {
                     HStack(alignment: .firstTextBaseline) {
@@ -830,12 +1247,16 @@ struct ClaudeFullCardView: View {
                 
                 let c7dVal = isUsedMode ? self.state.claude7d : max(0, 100 - self.state.claude7d)
                 let c7dTitle = isUsedMode ? "Hàng tuần: \(c7dVal)% đã dùng" : "Hàng tuần: \(c7dVal)% còn lại"
+                let c7dPaceInfo = computeWindowPace(usedPercent: self.state.claude7d, resetRaw: self.state.claude7dReset, windowSeconds: 604_800, isUsedMode: isUsedMode)
                 
                 MetricRow(
                     title: c7dTitle,
                     percent: Double(c7dVal),
                     resetText: formatResetWithEst(raw: self.state.claude7dReset),
-                    tint: Color(red: 218/255, green: 119/255, blue: 86/255)
+                    tint: claudeBrand,
+                    paceText: c7dPaceInfo?.summaryText,
+                    paceMarker: c7dPaceInfo?.markerPercent,
+                    paceIsOver: c7dPaceInfo?.isOverPace ?? false
                 )
                 
                 ForEach(self.state.claudeScoped) { scoped in
@@ -844,11 +1265,20 @@ struct ClaudeFullCardView: View {
                         title: isUsedMode ? "\(scoped.model) tuần: \(sVal)% đã dùng" : "\(scoped.model) tuần: \(sVal)% còn lại",
                         percent: Double(sVal),
                         resetText: formatResetWithEst(raw: scoped.resetText),
-                        tint: Color(red: 218/255, green: 119/255, blue: 86/255)
+                        tint: claudeBrand
                     )
+                }
+
+                if let rc = self.state.claudeResetCredits, !self.state.claudeEmail.isEmpty {
+                    LimitResetCreditsRow(credits: rc, tint: claudeBrand) {
+                        AppDelegate.shared?.confirmConsumeResetCredit(provider: "claude", email: self.state.claudeEmail, credits: rc)
+                    }
                 }
             }
             
+            ProviderIncidentRow(health: self.state.providerHealth, provider: .claude)
+            QuotaRunwayView(state: self.state, provider: .claude, account: self.state.claudeEmail)
+
             Divider()
             
             // 3. Pool Account List (Minimal Card-based with Instant Reordering)
@@ -873,7 +1303,7 @@ struct ClaudeFullCardView: View {
                         email: row.id,
                         index: index,
                         totalCount: rows.count,
-                        subDetails: row.subDetails,
+                        subDetails: self.state.maskEmails(row.subDetails, provider: .claude),
                         cells: row.cells,
                         isAvailable: row.isAvailable,
                         isCurrent: self.state.activeRouteId == row.id,
@@ -885,12 +1315,24 @@ struct ClaudeFullCardView: View {
                         onToggleEnabled: row.isPaused ? nil : { AppDelegate.shared?.confirmToggleEnabled(email: row.id, enable: row.isDisabled) },
                         onUpdateSetupToken: row.isConsole ? nil : { AppDelegate.shared?.openAccountAuth(provider: .claude, email: row.id, initialTab: .setupToken) },
                         onReauthOAuth: row.isConsole ? nil : { AppDelegate.shared?.openAccountAuth(provider: .claude, email: row.id, initialTab: .oauth) },
+                        onResetCooldown: (row.isConsole || row.isPaused || (row.cooldownLabel ?? "").isEmpty) ? nil : { AppDelegate.shared?.confirmResetCooldown(email: row.id, provider: "claude", authIndex: row.authIndex, summary: row.cooldownSummary) },
+                        onUseResetCredit: (!row.isConsole && !row.isPaused && row.resetCredits != nil) ? {
+                            if let rc = row.resetCredits {
+                                AppDelegate.shared?.confirmConsumeResetCredit(provider: "claude", email: row.id, credits: rc)
+                            }
+                        } : nil,
                         extraMenuTitle: row.isConsole ? "Cập nhật Console API key…" : nil,
                         onExtraMenu: row.isConsole ? { AppDelegate.shared?.openAccountAuth(provider: .claude, initialTab: .consoleKey, consoleKeyId: row.id) } : nil,
                         unavailableLabel: row.unavailableLabel,
+                        cooldownLabel: row.cooldownLabel,
+                        resetCredits: row.resetCredits,
+                        isBestBackup: row.isBestBackup,
                         statusText: row.statusText,
-                        title: row.title,
-                        badge: row.badge
+                        title: row.isConsole ? row.title.map { self.state.maskEmails($0, provider: .claude) } : (self.state.hideAccountEmails ? self.state.displayAccount(row.id, provider: .claude) : row.title),
+                        badge: row.badge.map { self.state.maskEmails($0, provider: .claude) },
+                        helpText: self.state.maskEmails(row.helpText ?? row.id, provider: .claude),
+                        readingCaption: row.isConsole ? nil : self.state.quotaAccountCaption(.claude, account: row.id),
+                        allowsIdentityCopy: !self.state.hideAccountEmails
                     )
                 }
             }
@@ -977,16 +1419,22 @@ struct AntigravityFullCardView: View {
                             .fontWeight(.semibold)
                     }
                     Spacer()
-                    Text(self.state.agyEmail)
+                    Text(self.state.displayAccount(self.state.agyEmail, provider: .antigravity))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
                 HStack(alignment: .firstTextBaseline) {
-                    Text(self.state.lastQuotaFetchAgoText)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                    if !self.state.switchingMessage.isEmpty {
+                        Text(self.state.switchingMessage)
+                            .font(.footnote)
+                            .foregroundColor(Color.blue)
+                    } else {
+                        Text(self.state.quotaCaption(.antigravity, account: self.state.agyEmail))
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                     Spacer()
                     Text("Gói \(self.state.agyTier)")
                         .font(.subheadline)
@@ -1071,6 +1519,9 @@ struct AntigravityFullCardView: View {
                 }
             }
             
+            ProviderIncidentRow(health: self.state.providerHealth, provider: .antigravity)
+            QuotaRunwayView(state: self.state, provider: .antigravity, account: self.state.agyEmail)
+
             Divider()
             
             VStack(alignment: .leading, spacing: 4) {
@@ -1109,7 +1560,8 @@ struct AntigravityFullCardView: View {
                         geminiWeeklyReset: self.state.agyGeminiWeeklyRefresh
                     )]
                     : self.state.agyAccounts
-                let activeEmail = (agyList.first { !$0.isPaused && !$0.disabled && $0.isAvailable }
+                let activeEmail = (agyList.first { !$0.isPaused && !$0.disabled && $0.isAvailable && !$0.inCooldown }
+                    ?? agyList.first { !$0.isPaused && !$0.disabled && $0.isAvailable }
                     ?? agyList.first { !$0.isPaused && !$0.disabled })?.email ?? self.state.agyEmail
 
                 ForEach(Array(agyList.enumerated()), id: \.element.id) { idx, acc in
@@ -1120,6 +1572,9 @@ struct AntigravityFullCardView: View {
                         if acc.disabled { return "Đang tắt" }
                         if acc.isProbeError {
                             return acc.errorHint.isEmpty ? "Không đọc được quota Gemini" : "Lỗi kiểm tra: \(acc.errorHint)"
+                        }
+                        if acc.inCooldown && !acc.cooldownSummary.isEmpty {
+                            return "CLIProxy cooldown: \(acc.cooldownSummary)"
                         }
                         return "Google CloudCode · Project: \(acc.projectId.isEmpty ? self.state.agyProject : acc.projectId)"
                     }()
@@ -1133,12 +1588,14 @@ struct AntigravityFullCardView: View {
                         if h.contains("500") || h.contains("502") || h.contains("503") { return "5xx" }
                         return "Lỗi"
                     }()
+                    let baseHelp = acc.modelTags.isEmpty ? acc.email : "\(acc.email) · Models: \(acc.modelTags.joined(separator: ", "))"
+                    let rowHelpText = acc.inCooldown && !acc.cooldownSummary.isEmpty ? "\(baseHelp)\nCLIProxy cooldown: \(acc.cooldownSummary)" : baseHelp
 
                     CompactAccountRowView(
                         email: acc.email,
                         index: idx,
                         totalCount: agyList.count,
-                        subDetails: rowSubDetails,
+                        subDetails: self.state.maskEmails(rowSubDetails, provider: .antigravity),
                         cells: acc.quotaCells(isUsedMode: isUsedMode),
                         isAvailable: isRowAvailable,
                         isCurrent: isCur,
@@ -1155,13 +1612,18 @@ struct AntigravityFullCardView: View {
                         },
                         onToggleEnabled: acc.isPaused || agyList.count <= 1 ? nil : { AppDelegate.shared?.confirmAgyToggleEnabled(email: acc.email, enable: acc.disabled) },
                         onReauthOAuth: { AppDelegate.shared?.openAccountAuth(provider: .antigravity, email: acc.email, initialTab: .oauth, projectId: acc.projectId) },
+                        onResetCooldown: acc.inCooldown && !acc.isPaused ? { AppDelegate.shared?.confirmResetCooldown(email: acc.email, provider: "antigravity", authIndex: acc.authIndex, summary: acc.cooldownSummary) } : nil,
                         extraMenuTitle: acc.isPaused ? nil : "Sửa GCP Project ID…",
                         onExtraMenu: acc.isPaused ? nil : { AppDelegate.shared?.openAccountAuth(provider: .antigravity, email: acc.email, initialTab: .projectId, projectId: acc.projectId) },
                         unavailableLabel: rowUnavailableLabel,
                         probeErrorLabel: rowProbeErrorLabel,
+                        cooldownLabel: acc.inCooldown ? (acc.cooldownRemaining.isEmpty ? "Đang khóa" : acc.cooldownRemaining) : nil,
                         statusText: rowStatusText,
+                        title: self.state.hideAccountEmails ? self.state.displayAccount(acc.email, provider: .antigravity) : nil,
                         badge: acc.tier,
-                        helpText: acc.modelTags.isEmpty ? acc.email : "\(acc.email) · Models: \(acc.modelTags.joined(separator: ", "))",
+                        helpText: self.state.maskEmails(rowHelpText, provider: .antigravity),
+                        readingCaption: self.state.quotaAccountCaption(.antigravity, account: acc.email),
+                        allowsIdentityCopy: !self.state.hideAccountEmails,
                         accentTint: agyBrand
                     )
                 }
@@ -1198,13 +1660,19 @@ struct CodexFullCardView: View {
                             .font(.headline)
                             .fontWeight(.bold)
                     }
-                    Text(self.state.lastQuotaFetchAgoText)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                    if !self.state.switchingMessage.isEmpty {
+                        Text(self.state.switchingMessage)
+                            .font(.footnote)
+                            .foregroundColor(Color.blue)
+                    } else {
+                        Text(self.state.quotaCaption(.codex, account: self.state.codexEmail))
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 Spacer()
                 VStack(alignment: .trailing, spacing: 2) {
-                    Text(self.state.codexEmail.isEmpty ? "Chưa có tài khoản" : self.state.codexEmail)
+                    Text(self.state.codexEmail.isEmpty ? "Chưa có tài khoản" : self.state.displayAccount(self.state.codexEmail, provider: .codex))
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -1219,7 +1687,8 @@ struct CodexFullCardView: View {
             VStack(alignment: .leading, spacing: 10) {
                 let c5hVal = isUsedMode ? self.state.codexUsed5h : self.state.codexRemaining5h
                 let c5hTitle = isUsedMode ? "Phiên 5h: \(c5hVal)% đã dùng" : "Phiên 5h còn lại: \(c5hVal)%"
-                let c5hPace = isUsedMode ? "\(self.state.codexRemaining5h)% còn lại" : "Đã dùng \(self.state.codexUsed5h)%"
+                let c5hPaceInfo = computeWindowPace(usedPercent: self.state.codexUsed5h, resetRaw: self.state.codexReset5h, windowSeconds: 18_000, isUsedMode: isUsedMode)
+                let c5hPace = c5hPaceInfo?.summaryText ?? (isUsedMode ? "\(self.state.codexRemaining5h)% còn lại" : "Đã dùng \(self.state.codexUsed5h)%")
 
                 MetricRow(
                     title: c5hTitle,
@@ -1227,12 +1696,14 @@ struct CodexFullCardView: View {
                     resetText: formatResetWithEst(raw: self.state.codexReset5h),
                     tint: codexBrand,
                     paceText: c5hPace,
-                    paceMarker: nil
+                    paceMarker: c5hPaceInfo?.markerPercent,
+                    paceIsOver: c5hPaceInfo?.isOverPace ?? false
                 )
 
                 let cWkVal = isUsedMode ? self.state.codexUsedWeekly : self.state.codexRemainingWeekly
                 let cWkTitle = isUsedMode ? "Hàng tuần: \(cWkVal)% đã dùng" : "Hàng tuần còn lại: \(cWkVal)%"
-                let cWkPace = isUsedMode ? "\(self.state.codexRemainingWeekly)% còn lại" : "Đã dùng \(self.state.codexUsedWeekly)%"
+                let cWkPaceInfo = computeWindowPace(usedPercent: self.state.codexUsedWeekly, resetRaw: self.state.codexResetWeekly, windowSeconds: 604_800, isUsedMode: isUsedMode)
+                let cWkPace = cWkPaceInfo?.summaryText ?? (isUsedMode ? "\(self.state.codexRemainingWeekly)% còn lại" : "Đã dùng \(self.state.codexUsedWeekly)%")
 
                 MetricRow(
                     title: cWkTitle,
@@ -1240,9 +1711,19 @@ struct CodexFullCardView: View {
                     resetText: formatResetWithEst(raw: self.state.codexResetWeekly),
                     tint: Color(red: 245/255, green: 197/255, blue: 66/255),
                     paceText: cWkPace,
-                    paceMarker: nil
+                    paceMarker: cWkPaceInfo?.markerPercent,
+                    paceIsOver: cWkPaceInfo?.isOverPace ?? false
                 )
+
+                if let rc = self.state.codexResetCredits, !self.state.codexEmail.isEmpty {
+                    LimitResetCreditsRow(credits: rc, tint: codexBrand) {
+                        AppDelegate.shared?.confirmConsumeResetCredit(provider: "codex", email: self.state.codexEmail, credits: rc)
+                    }
+                }
             }
+
+            ProviderIncidentRow(health: self.state.providerHealth, provider: .codex)
+            QuotaRunwayView(state: self.state, provider: .codex, account: self.state.codexEmail)
 
             Divider()
 
@@ -1258,17 +1739,25 @@ struct CodexFullCardView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                let activeEmail = (self.state.codexAccounts.first { !$0.isPaused && !$0.disabled && $0.isAvailable }
+                let activeEmail = (self.state.codexAccounts.first { !$0.isPaused && !$0.disabled && $0.isAvailable && !$0.inCooldown }
+                    ?? self.state.codexAccounts.first { !$0.isPaused && !$0.disabled && $0.isAvailable }
                     ?? self.state.codexAccounts.first { $0.isUsable })?.email ?? self.state.codexEmail
+                let bestBackupEmail = self.state.codexAccounts
+                    .filter { !$0.isPaused && !$0.disabled && $0.isAvailable && !$0.inCooldown && $0.email.lowercased() != activeEmail.lowercased() }
+                    .max { ($0.remainingWeekly, $0.remaining5h) < ($1.remainingWeekly, $1.remaining5h) }?.email.lowercased()
 
                 ForEach(Array(self.state.codexAccounts.enumerated()), id: \.element.id) { idx, acc in
                     let isCur = acc.email.lowercased() == activeEmail.lowercased() && acc.isUsable
+                    let isBest = bestBackupEmail == acc.email.lowercased()
                     let isRowAvailable = !acc.isPaused && !acc.disabled && acc.isAvailable
                     let rowSubDetails: String = {
                         if acc.isPaused { return "Đã cách ly" }
                         if acc.disabled { return "Đang tắt" }
                         if acc.isProbeError {
                             return acc.errorHint.isEmpty ? "Không đọc được quota Codex" : "Lỗi kiểm tra: \(acc.errorHint)"
+                        }
+                        if acc.inCooldown && !acc.cooldownSummary.isEmpty {
+                            return "CLIProxy cooldown: \(acc.cooldownSummary)"
                         }
                         return "OpenAI Codex · Gói \(acc.plan)"
                     }()
@@ -1281,12 +1770,13 @@ struct CodexFullCardView: View {
                         if h.contains("429") { return "429" }
                         return "Lỗi"
                     }()
+                    let rowHelpText = acc.inCooldown && !acc.cooldownSummary.isEmpty ? "\(acc.email)\nCLIProxy cooldown: \(acc.cooldownSummary)" : acc.email
 
                     CompactAccountRowView(
                         email: acc.email,
                         index: idx,
                         totalCount: self.state.codexAccounts.count,
-                        subDetails: rowSubDetails,
+                        subDetails: self.state.maskEmails(rowSubDetails, provider: .codex),
                         cells: acc.quotaCells(isUsedMode: isUsedMode),
                         isAvailable: isRowAvailable,
                         isCurrent: isCur,
@@ -1300,11 +1790,23 @@ struct CodexFullCardView: View {
                             }
                         },
                         onToggleEnabled: acc.isPaused ? nil : { AppDelegate.shared?.confirmCodexToggleEnabled(email: acc.email, enable: acc.disabled) },
+                        onResetCooldown: acc.inCooldown && !acc.isPaused ? { AppDelegate.shared?.confirmResetCooldown(email: acc.email, provider: "codex", authIndex: acc.authIndex, summary: acc.cooldownSummary) } : nil,
+                        onUseResetCredit: (!acc.isPaused && acc.resetCredits != nil) ? {
+                            if let rc = acc.resetCredits {
+                                AppDelegate.shared?.confirmConsumeResetCredit(provider: "codex", email: acc.email, credits: rc)
+                            }
+                        } : nil,
                         unavailableLabel: rowUnavailableLabel,
                         probeErrorLabel: rowProbeErrorLabel,
+                        cooldownLabel: acc.inCooldown ? (acc.cooldownRemaining.isEmpty ? "Đang khóa" : acc.cooldownRemaining) : nil,
+                        resetCredits: acc.resetCredits,
+                        isBestBackup: isBest,
                         statusText: rowStatusText,
+                        title: self.state.hideAccountEmails ? self.state.displayAccount(acc.email, provider: .codex) : nil,
                         badge: acc.plan,
-                        helpText: acc.email,
+                        helpText: self.state.maskEmails(rowHelpText, provider: .codex),
+                        readingCaption: self.state.quotaAccountCaption(.codex, account: acc.email),
+                        allowsIdentityCopy: !self.state.hideAccountEmails,
                         accentTint: codexBrand
                     )
                 }
@@ -1379,7 +1881,16 @@ struct SettingsView: View {
                     }
                 ))
                 .font(.headline)
-                
+                Toggle("Ẩn email tài khoản khi chia sẻ màn hình", isOn: $state.hideAccountEmails)
+                Toggle("Gộp Claude, Codex và Antigravity vào một menu", isOn: Binding(
+                    get: { self.state.mergeAIMenus },
+                    set: { value in
+                        self.state.mergeAIMenus = value
+                        UserDefaults.standard.set(value, forKey: "quota_merge_ai_menus")
+                        AppDelegate.shared?.updateStatusItemVisibility()
+                    }
+                ))
+
                 Text("Tự động gửi yêu cầu kiểm tra dữ liệu quota & thông số phần cứng Ubuntu mới nhất mỗi khi bạn click vào biểu tượng trên Menubar.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1590,6 +2101,7 @@ class QuotaState: ObservableObject {
     @Published var switchingMessage = ""
     @Published var claudeAccounts: [PoolAccountItem] = []
     @Published var claudeScoped: [ScopedQuota] = []
+    @Published var claudeResetCredits: ResetCreditsInfo? = nil
     
     @Published var agyEmail = "hieudat2310.bh@gmail.com"
     @Published var agyProject = "hazel-dock"
@@ -1606,6 +2118,7 @@ class QuotaState: ObservableObject {
     @Published var codexUsedWeekly: Int = 0
     @Published var codexRemainingWeekly: Int = 100
     @Published var codexResetWeekly: String = ""
+    @Published var codexResetCredits: ResetCreditsInfo? = nil
     @Published var codexAccounts: [CodexAccountItem] = []
     @Published var geminiUsed = 48
     @Published var geminiReset = "3h 14m"
@@ -1652,8 +2165,21 @@ class QuotaState: ObservableObject {
     @Published var isStartingTunnel: Bool = false
     
     // Default refresh: 60s (1 phút)
-    @Published var lastQuotaFetchDate: Date = Date()
-    @Published var lastQuotaFetchAgoText: String = "Vừa xong"
+    let providerHealth = ProviderHealthStore()
+    @Published var isRefreshingQuota = false
+    private var quotaRefreshQueued = false
+    @Published var hideAccountEmails = UserDefaults.standard.bool(forKey: "quota_hide_account_emails") {
+        didSet {
+            UserDefaults.standard.set(hideAccountEmails, forKey: "quota_hide_account_emails")
+            onUpdate?()
+        }
+    }
+    @Published var quotaClock = Date()
+    @Published private var quotaReadings: [AIProvider: [String: AccountQuotaReading]] = [:]
+    @Published private var quotaBridgeErrors: [AIProvider: String] = [:]
+    @Published private(set) var quotaHistory = QuotaHistory()
+    @Published var mergeAIMenus = UserDefaults.standard.bool(forKey: "quota_merge_ai_menus")
+    private var quotaCompletedRequests: [AIProvider: Date] = [:]
     @Published var bridgeHost: String = UserDefaults.standard.string(forKey: "quota_bridge_host") ?? "http://100.77.99.14:8318"
     @Published var hostBridgeHost: String = UserDefaults.standard.string(forKey: "host_bridge_host") ?? "http://100.127.1.234:8318"
     @Published var refreshOnOpen: Bool = UserDefaults.standard.bool(forKey: "quota_refresh_on_open")
@@ -1731,7 +2257,8 @@ class QuotaState: ObservableObject {
     }
 
     static func currentAccount(in accounts: [PoolAccountItem]) -> PoolAccountItem? {
-        accounts.first { !$0.isDisabled && !$0.isPaused && $0.isAvailable }
+        accounts.first { !$0.isDisabled && !$0.isPaused && $0.isAvailable && !$0.inCooldown }
+            ?? accounts.first { !$0.isDisabled && !$0.isPaused && $0.isAvailable }
             ?? accounts.first { !$0.isDisabled && !$0.isPaused }
             ?? accounts.first
     }
@@ -1739,8 +2266,14 @@ class QuotaState: ObservableObject {
     var routeRows: [RouteRow] {
         var byId: [String: RouteRow] = [:]
         let isUsedMode = quotaDisplayMode == "used"
+        let activeEmail = Self.currentAccount(in: claudeAccounts)?.email
+        let bestBackupEmail = claudeAccounts
+            .filter { !$0.isDisabled && !$0.isPaused && $0.isAvailable && !$0.inCooldown && $0.email != activeEmail }
+            .max { ($0.remainingWeekly, $0.remaining5h) < ($1.remainingWeekly, $1.remaining5h) }?.email
         for a in claudeAccounts {
-            byId[a.email] = RouteRow(id: a.email, subDetails: a.statusLine, cells: a.quotaCells(isUsedMode: isUsedMode), isAvailable: a.isAvailable, isProbeError: a.isProbeError, isDisabled: a.isDisabled, isPaused: a.isPaused, unavailableLabel: a.isPaused ? "Cách ly" : "Hết hạn", statusText: (a.isAvailable && !a.isDisabled && !a.isPaused) ? "Sẵn sàng" : nil, badge: a.plan)
+            let cooldownLbl = a.inCooldown ? (a.cooldownRemaining.isEmpty ? "Đang khóa" : a.cooldownRemaining) : nil
+            let rowHelp = a.inCooldown && !a.cooldownSummary.isEmpty ? "\(a.email)\nCLIProxy cooldown: \(a.cooldownSummary)" : a.email
+            byId[a.email] = RouteRow(id: a.email, subDetails: a.statusLine, cells: a.quotaCells(isUsedMode: isUsedMode), isAvailable: a.isAvailable, isProbeError: a.isProbeError, isDisabled: a.isDisabled, isPaused: a.isPaused, unavailableLabel: a.isPaused ? "Cách ly" : "Hết hạn", cooldownLabel: cooldownLbl, cooldownSummary: a.cooldownSummary, authIndex: a.authIndex, resetCredits: a.resetCredits, isBestBackup: bestBackupEmail == a.email, statusText: (a.isAvailable && !a.isDisabled && !a.isPaused) ? "Sẵn sàng" : nil, badge: a.plan, helpText: rowHelp)
         }
         for k in consoleKeys {
             byId[k.id] = RouteRow(id: k.id, subDetails: k.detailText, isAvailable: k.isUsable, isProbeError: k.state == "rate_limited", isDisabled: !k.enabled, isConsole: true, unavailableLabel: k.state == "no_credit" ? "Hết credit" : "Lỗi key", statusText: (k.state == "ok" && k.enabled) ? "Còn credit" : nil, title: k.displayName, badge: k.org.isEmpty ? nil : k.id)
@@ -1748,7 +2281,8 @@ class QuotaState: ObservableObject {
         var rows = routingOrder.compactMap { byId[$0] }
         let seen = Set(rows.map { $0.id })
         rows += claudeAccounts.filter { !seen.contains($0.email) }.compactMap { byId[$0.email] }
-        if let activeIndex = rows.firstIndex(where: { !$0.isDisabled && !$0.isPaused && $0.isAvailable }) {
+        if let activeIndex = rows.firstIndex(where: { !$0.isDisabled && !$0.isPaused && $0.isAvailable && ($0.cooldownLabel ?? "").isEmpty })
+            ?? rows.firstIndex(where: { !$0.isDisabled && !$0.isPaused && $0.isAvailable }) {
             rows[activeIndex].statusText = "Đang dùng"
         }
         return rows
@@ -1756,7 +2290,8 @@ class QuotaState: ObservableObject {
 
     var activeRouteId: String? {
         let rows = routeRows
-        return rows.first { !$0.isDisabled && !$0.isPaused && $0.isAvailable }?.id
+        return rows.first { !$0.isDisabled && !$0.isPaused && $0.isAvailable && ($0.cooldownLabel ?? "").isEmpty }?.id
+            ?? rows.first { !$0.isDisabled && !$0.isPaused && $0.isAvailable }?.id
             ?? rows.first { !$0.isDisabled && !$0.isPaused }?.id
     }
 
@@ -1810,30 +2345,82 @@ class QuotaState: ObservableObject {
         self.saveOrder()
     }
 
-    func updateAgoText() {
-        let timeFormatter = DateFormatter()
-        timeFormatter.dateFormat = "HH:mm"
-        let timeStr = timeFormatter.string(from: self.lastQuotaFetchDate)
-        
-        let delta = Date().timeIntervalSince(self.lastQuotaFetchDate)
-        let elapsed = max(0, Int(delta))
-        let relativeStr: String
-        if elapsed < 15 {
-            relativeStr = "Vừa xong"
-        } else if elapsed < 60 {
-            relativeStr = "\(elapsed)s trước"
-        } else if elapsed < 3600 {
-            relativeStr = "\(elapsed / 60)m trước"
-        } else if elapsed < 86400 {
-            relativeStr = "\(elapsed / 3600)h trước"
-        } else {
-            relativeStr = "1d trước"
+    func reading(_ provider: AIProvider, _ account: String) -> AccountQuotaReading? {
+        quotaReadings[provider]?[account.lowercased()]
+    }
+
+    func activeAccount(for provider: AIProvider) -> String {
+        switch provider {
+        case .claude: claudeEmail
+        case .codex: codexEmail
+        case .antigravity: agyEmail
         }
-        self.lastQuotaFetchAgoText = "Cập nhật lúc \(timeStr) · \(relativeStr)"
+    }
+
+    func quotaAccounts(for provider: AIProvider) -> [String] {
+        switch provider {
+        case .claude: claudeAccounts.map(\.email)
+        case .codex: codexAccounts.map(\.email)
+        case .antigravity: agyAccounts.map(\.email)
+        }
+    }
+
+    func displayAccount(_ account: String, provider: AIProvider) -> String {
+        guard hideAccountEmails, !account.isEmpty else { return account }
+        return AccountPresentation.label(account, in: quotaAccounts(for: provider))
+    }
+
+    func maskEmails(_ text: String, provider: AIProvider? = nil) -> String {
+        guard hideAccountEmails else { return text }
+        return AccountPresentation.redact(text) { account in
+            if let provider { return self.displayAccount(account, provider: provider) }
+            return "Tài khoản ẩn"
+        }
+    }
+
+    func quotaCaption(_ provider: AIProvider, account: String) -> String {
+        let accountTime = reading(provider, account)?.dateText(at: quotaClock)
+        if let error = quotaBridgeErrors[provider] {
+            return [error, accountTime].compactMap { $0 }.joined(separator: " · ")
+        }
+        return accountTime ?? "Chưa có dữ liệu hạn mức"
+    }
+
+    func quotaAccountCaption(_ provider: AIProvider, account: String) -> String {
+        [quotaCaption(provider, account: account), reading(provider, account)?.resetCreditText]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private func completeQuotaRequest(_ provider: AIProvider, started: Date, accounts: [[String: Any]]?, status: Int) -> Bool {
+        if let completed = quotaCompletedRequests[provider], completed > started { return false }
+        quotaCompletedRequests[provider] = started
+        quotaClock = Date()
+        guard let accounts else {
+            quotaBridgeErrors[provider] = status == 401 || status == 403 ? "Bridge từ chối truy cập" : "Không đọc được bridge"
+            return false
+        }
+        quotaBridgeErrors[provider] = nil
+        var readings: [String: AccountQuotaReading] = [:]
+        for row in accounts {
+            guard let email = row["email"] as? String, !email.isEmpty else { continue }
+            readings[email.lowercased()] = AccountQuotaReading(row, provider: provider)
+        }
+        quotaReadings[provider] = readings
+        quotaHistory.record(provider: provider, accounts: readings, now: quotaClock)
+        return true
+    }
+
+    func fetchUsageSummary(days: Int) async throws -> UsageSummary {
+        guard var url = URLComponents(string: "\(baseUrl)/v1/usage-summary") else { throw URLError(.badURL) }
+        url.queryItems = [URLQueryItem(name: "days", value: String(days))]
+        guard let endpoint = url.url else { throw URLError(.badURL) }
+        let (data, response) = try await URLSession.shared.data(for: authedRequest(endpoint))
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        return try JSONDecoder().decode(UsageSummary.self, from: data)
     }
 
     func switchPriority(to email: String) {
-        self.switchingMessage = "Đang chuyển sang \(email)..."
+        self.switchingMessage = "Đang chuyển tài khoản…"
         guard let url = URL(string: "\(self.baseUrl)/v1/set-priority") else { return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -1887,7 +2474,7 @@ class QuotaState: ObservableObject {
 
     func setEnabled(email: String, enabled: Bool, onError: @escaping (String) -> Void) {
         guard let url = URL(string: "\(self.baseUrl)/v1/set-enabled") else { return }
-        self.switchingMessage = enabled ? "Đang bật \(email)..." : "Đang tắt \(email)..."
+        self.switchingMessage = enabled ? "Đang bật tài khoản…" : "Đang tắt tài khoản…"
         var req = authedRequest(url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -1897,7 +2484,7 @@ class QuotaState: ObservableObject {
             let body = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
             DispatchQueue.main.async {
                 if status == 200 {
-                    self.switchingMessage = enabled ? "Đã bật \(email)" : "Đã tắt \(email)"
+                    self.switchingMessage = enabled ? "Đã bật tài khoản" : "Đã tắt tài khoản"
                 } else {
                     self.switchingMessage = ""
                     onError(body?["error"] as? String ?? error?.localizedDescription ?? "HTTP \(status)")
@@ -2061,23 +2648,96 @@ class QuotaState: ObservableObject {
         }.resume()
     }
 
-    func fetchData() {
-        if let codexUrl = URL(string: "\(self.baseUrl)/v1/codex-quota") {
-            URLSession.shared.dataTask(with: authedRequest(codexUrl)) { data, response, _ in
-                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                guard status == 200, let data = data,
-                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                    if status == 404 {
-                        DispatchQueue.main.async {
-                            self.codexHasUsableAccounts = false
-                            self.codexUsableCount = 0
-                            self.codexAccounts = []
-                            self.onUpdate?()
+    func resetRoutingCooldown(authIndex: String = "", email: String = "", provider: String = "", onError: @escaping (String) -> Void) {
+        guard let url = URL(string: "\(self.baseUrl)/v1/routing-cooldown-reset") else { return }
+        self.switchingMessage = "Đang xóa cooldown..."
+        var req = authedRequest(url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var payload: [String: Any] = [:]
+        if !authIndex.isEmpty { payload["auth_index"] = authIndex }
+        if !email.isEmpty { payload["email"] = email }
+        if !provider.isEmpty { payload["provider"] = provider }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+        URLSession.shared.dataTask(with: req) { data, response, error in
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let body = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            DispatchQueue.main.async {
+                if status == 200 {
+                    self.switchingMessage = "Đã xóa cooldown!"
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                        if self.switchingMessage == "Đã xóa cooldown!" {
+                            self.switchingMessage = ""
                         }
                     }
-                    return
+                } else {
+                    self.switchingMessage = ""
+                    onError(body?["error"] as? String ?? error?.localizedDescription ?? "HTTP \(status)")
                 }
+                self.fetchData()
+            }
+        }.resume()
+    }
+
+    func consumeProviderResetCredit(provider: String, email: String, credits: ResetCreditsInfo, onError: @escaping (String) -> Void) {
+        guard let url = URL(string: "\(self.baseUrl)/v1/provider-reset-credit") else { return }
+        self.switchingMessage = "Đang kích hoạt Reset Credit..."
+        var req = authedRequest(url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var payload: [String: Any] = [
+            "provider": provider,
+            "email": email,
+            "request_id": UUID().uuidString,
+        ]
+        if !credits.program.isEmpty { payload["program"] = credits.program }
+        if !credits.firstCreditId.isEmpty { payload["credit_id"] = credits.firstCreditId }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+        URLSession.shared.dataTask(with: req) { data, response, error in
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let body = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            DispatchQueue.main.async {
+                if status == 200 && (body?["ok"] as? Bool ?? false) {
+                    self.switchingMessage = "Đã kích hoạt Reset Credit!"
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                        if self.switchingMessage == "Đã kích hoạt Reset Credit!" {
+                            self.switchingMessage = ""
+                        }
+                    }
+                } else {
+                    self.switchingMessage = ""
+                    onError(body?["error"] as? String ?? error?.localizedDescription ?? "HTTP \(status)")
+                }
+                self.fetchData()
+            }
+        }.resume()
+    }
+
+    func fetchData(queueIfBusy: Bool = true) {
+        providerHealth.refreshIfDue()
+        if isRefreshingQuota {
+            quotaRefreshQueued = quotaRefreshQueued || queueIfBusy
+            return
+        }
+        isRefreshingQuota = true
+        let refresh = DispatchGroup()
+        let started = Date()
+        if let codexUrl = URL(string: "\(self.baseUrl)/v1/codex-quota") {
+            refresh.enter()
+            URLSession.shared.dataTask(with: authedRequest(codexUrl)) { data, response, _ in
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                let json = status == 200 ? data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } : nil
                 DispatchQueue.main.async {
+                    defer { refresh.leave() }
+                    let accounts = status == 404 ? [] : json?["accounts"] as? [[String: Any]]
+                    guard self.completeQuotaRequest(.codex, started: started, accounts: accounts, status: status) else { return }
+                    guard let json else {
+                        self.codexHasUsableAccounts = false
+                        self.codexUsableCount = 0
+                        self.codexAccounts = []
+                        self.onUpdate?()
+                        return
+                    }
                     self.codexHasUsableAccounts = json["has_usable_accounts"] as? Bool ?? false
                     self.codexUsableCount = json["usable_count"] as? Int ?? 0
                     self.codexEmail = json["email"] as? String ?? ""
@@ -2104,26 +2764,37 @@ class QuotaState: ObservableObject {
                                 quotaLoaded: a["quota_loaded"] as? Bool ?? false,
                                 isProbeError: a["is_probe_error"] as? Bool ?? false,
                                 errorHint: a["error_hint"] as? String ?? "",
+                                inCooldown: a["in_cooldown"] as? Bool ?? false,
+                                cooldownRemaining: a["cooldown_remaining"] as? String ?? "",
+                                cooldownSummary: a["cooldown_summary"] as? String ?? "",
+                                authIndex: a["auth_index"] as? String ?? "",
                                 used5h: u5,
                                 remaining5h: a["remaining_5h"] as? Int ?? max(0, 100 - u5),
                                 reset5h: a["reset_5h"] as? String ?? "",
                                 usedWeekly: uw,
                                 remainingWeekly: a["remaining_weekly"] as? Int ?? max(0, 100 - uw),
-                                resetWeekly: a["reset_weekly"] as? String ?? ""
+                                resetWeekly: a["reset_weekly"] as? String ?? "",
+                                resetCredits: ResetCreditsInfo.parse(a["reset_credits_status"] as? String == "stale" ? nil : a["reset_credits"] as? [String: Any])
                             )
                         }
                     } else {
                         self.codexAccounts = []
                     }
+                    self.codexResetCredits = self.codexAccounts.first { $0.email == self.codexEmail }?.resetCredits
                     self.onUpdate?()
                 }
             }.resume()
         }
         if let agyUrl = URL(string: "\(self.baseUrl)/v1/antigravity-quota") {
-            URLSession.shared.dataTask(with: authedRequest(agyUrl)) { data, _, _ in
-                guard let data = data,
-                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+            refresh.enter()
+            URLSession.shared.dataTask(with: authedRequest(agyUrl)) { data, response, _ in
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                let json = status == 200 ? data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } : nil
+                let accounts = json?["accounts"] as? [[String: Any]]
                 DispatchQueue.main.async {
+                    defer { refresh.leave() }
+                    guard self.completeQuotaRequest(.antigravity, started: started, accounts: accounts, status: status),
+                          let json else { return }
                     self.agyEmail = json["email"] as? String ?? self.agyEmail
                     self.agyProject = json["project_id"] as? String ?? self.agyProject
                     self.agyTier = json["tier"] as? String ?? "Pro"
@@ -2144,6 +2815,10 @@ class QuotaState: ObservableObject {
                                 isAvailable: a["is_available"] as? Bool ?? true,
                                 isProbeError: a["is_probe_error"] as? Bool ?? false,
                                 errorHint: a["error_hint"] as? String ?? "",
+                                inCooldown: a["in_cooldown"] as? Bool ?? false,
+                                cooldownRemaining: a["cooldown_remaining"] as? String ?? "",
+                                cooldownSummary: a["cooldown_summary"] as? String ?? "",
+                                authIndex: a["auth_index"] as? String ?? "",
                                 gemini5hRemaining: g5Rem,
                                 gemini5hUsed: a["gemini_5h_used"] as? Int ?? max(0, 100 - g5Rem),
                                 gemini5hReset: a["gemini_5h_reset"] as? String ?? "",
@@ -2173,18 +2848,21 @@ class QuotaState: ObservableObject {
                         self.agyClaudeReset = self.agyClaudeGptWeeklyRefresh
                         self.agyGptUsed = self.agyClaudeUsed
                     }
-                    self.updateAgoText()
                     self.onUpdate?()
                 }
             }.resume()
         }
         
         if let poolUrl = URL(string: "\(self.baseUrl)/v1/pool-status") {
-            URLSession.shared.dataTask(with: authedRequest(poolUrl)) { data, _, _ in
-                guard let data = data,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let accs = json["accounts"] as? [[String: Any]] else { return }
+            refresh.enter()
+            URLSession.shared.dataTask(with: authedRequest(poolUrl)) { data, response, _ in
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                let json = status == 200 ? data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } : nil
+                let accounts = json?["accounts"] as? [[String: Any]]
                 DispatchQueue.main.async {
+                    defer { refresh.leave() }
+                    guard self.completeQuotaRequest(.claude, started: started, accounts: accounts, status: status),
+                          let json, let accs = accounts else { return }
                     var parsedList: [PoolAccountItem] = []
                     for a in accs {
                         let em = a["email"] as? String ?? ""
@@ -2222,7 +2900,12 @@ class QuotaState: ObservableObject {
                             isDisabled: disabled,
                             isPaused: paused,
                             scoped: scopedList,
-                            has5hLimit: a["has_5h_limit"] as? Bool ?? true
+                            has5hLimit: a["has_5h_limit"] as? Bool ?? true,
+                            inCooldown: a["in_cooldown"] as? Bool ?? false,
+                            cooldownRemaining: a["cooldown_remaining"] as? String ?? "",
+                            cooldownSummary: a["cooldown_summary"] as? String ?? "",
+                            authIndex: a["auth_index"] as? String ?? "",
+                            resetCredits: ResetCreditsInfo.parse(a["reset_credits_status"] as? String == "stale" ? nil : a["reset_credits"] as? [String: Any])
                         ))
                     }
                     self.claudeAccounts = parsedList
@@ -2236,14 +2919,16 @@ class QuotaState: ObservableObject {
                         self.claudeHas5h = current.has5hLimit
                         self.claude7d = current.usedWeekly
                         if current.isProbeError {
-                            self.claude5hReset = "Tạm nghẽn 429"
-                            self.claude7dReset = "Tạm nghẽn 429"
+                            let label = self.reading(.claude, current.email)?.error ?? "Không đọc được hạn mức"
+                            self.claude5hReset = label
+                            self.claude7dReset = label
                         } else {
                             self.claude5hReset = current.reset5h.isEmpty ? "Đầy đủ" : current.reset5h
                             self.claude7dReset = current.resetWeekly
                         }
                         self.claudePaceReserve = current.remaining5h
                         self.claudeScoped = current.scoped
+                        self.claudeResetCredits = current.resetCredits
                     }
                     
                     if let cs = json["console"] as? [String: Any] {
@@ -2297,13 +2982,19 @@ class QuotaState: ObservableObject {
                         }
                     }
                     
-                    self.lastQuotaFetchDate = Date()
-                    self.updateAgoText()
                     self.onUpdate?()
                 }
             }.resume()
         }
         
+        refresh.notify(queue: .main) { [weak self] in
+            guard let self else { return }
+            self.isRefreshingQuota = false
+            if self.quotaRefreshQueued {
+                self.quotaRefreshQueued = false
+                self.fetchData(queueIfBusy: false)
+            }
+        }
         self.fetchSystemData()
     }
     
@@ -2734,6 +3425,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var agyItem: NSStatusItem!
     var codexItem: NSStatusItem!
     var ubuntuItem: NSStatusItem!
+    var unifiedQuotaItem: NSStatusItem!
+    var usageWindow: NSWindow?
     
     let state = QuotaState()
     var timer: Timer?
@@ -2746,6 +3439,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     
     var opsPollTimer: Timer?
     var quickOpenTimer: Timer?
+    private weak var trackingStatusMenu: NSMenu?
+    private let refreshShortcut = MenuRefreshShortcut()
 
     func menuWillOpen(_ menu: NSMenu) {
         if menu === ubuntuItem.menu {
@@ -2754,12 +3449,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             quickOpenTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true, block: { [weak self] _ in self?.opsModel.refreshStatus() })
             RunLoop.main.add(quickOpenTimer!, forMode: .common)
         }
-        state.updateAgoText()
+        state.quotaClock = Date()
         self.adjustMenuHostingHeights()
-        // Always refresh host telemetry immediately on click for true real-time responsiveness
-        state.fetchSystemData()
+        trackingStatusMenu = menu
+        refreshShortcut.start { [weak self] in self?.refreshClicked() }
+        state.providerHealth.refreshIfDue()
         if state.refreshOnOpen {
-            state.fetchData()
+            state.fetchData(queueIfBusy: false)
+        } else {
+            state.fetchSystemData()
         }
     }
     
@@ -2796,6 +3494,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuDidClose(_ menu: NSMenu) {
+        if trackingStatusMenu === menu {
+            trackingStatusMenu = nil
+            refreshShortcut.stop()
+        }
         if menu === ubuntuItem.menu {
             quickOpenTimer?.invalidate()
             quickOpenTimer = nil
@@ -2809,8 +3511,82 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         openOpsWindow()
     }
     
+    private func installMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "Đóng cửa sổ", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(withTitle: "Thoát OrbiterMenuBar", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+
+        let editMenuItem = NSMenuItem()
+        mainMenu.addItem(editMenuItem)
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(NSMenuItem.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    private func installStatusMenu<Content: View>(
+        on statusItem: NSStatusItem,
+        width: CGFloat = 365,
+        commands: [StatusMenuCommand],
+        @ViewBuilder content: () -> Content
+    ) -> NSView {
+        let menu = RefreshableStatusMenu()
+        menu.onRefresh = { [weak self] in self?.refreshClicked() }
+        let hosting = NSHostingView(rootView: MenuGlassContainer(state: state, commands: commands, onCommand: { [weak self, weak menu] command in
+            if command.keepsMenuOpen {
+                self?.refreshClicked()
+                return
+            }
+            menu?.cancelTracking()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                NSApp.sendAction(command.action, to: self.target(for: command), from: nil)
+            }
+        }, content: content))
+        hosting.frame.size = NSSize(width: width, height: hosting.fittingSize.height)
+        let body = NSMenuItem()
+        body.view = hosting
+        menu.addItem(body)
+
+        for command in commands where !command.key.isEmpty && !command.keepsMenuOpen {
+            let shortcut = NSMenuItem(title: command.title, action: command.action, keyEquivalent: command.key)
+            shortcut.target = target(for: command)
+            shortcut.isHidden = true
+            shortcut.allowsKeyEquivalentWhenHidden = true
+            menu.addItem(shortcut)
+        }
+        menu.delegate = self
+        statusItem.menu = menu
+        return hosting
+    }
+
+    private func target(for command: StatusMenuCommand) -> AnyObject {
+        if command.action == #selector(NSApplication.terminate(_:)) {
+            return NSApp
+        }
+        return self
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppDelegate.shared = self
+        installMainMenu()
+        let refresh = StatusMenuCommand(title: "Làm mới", symbol: "arrow.clockwise", key: "r", action: #selector(refreshClicked), keepsMenuOpen: true)
+        let usage = StatusMenuCommand(title: "Sử dụng", symbol: "chart.bar.xaxis", key: "u", action: #selector(openUsageClicked))
+        let settings = StatusMenuCommand(title: "Cài đặt", symbol: "gearshape", key: ",", action: #selector(settingsClicked))
+        let quit = StatusMenuCommand(title: "Thoát", symbol: "xmark.square", key: "q", action: #selector(NSApplication.terminate(_:)))
         
         // 1. Antigravity Item & Native NSMenu
         agyItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -2829,42 +3605,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             btn.title = " 5h \(disp5h)% · W \(dispWk)%"
             btn.toolTip = "Antigravity Quota (\(isUsed ? "Đã dùng" : "Còn lại")):\n• Gemini: 5h \(gem5h)% · Tuần \(gemWk)%\n• Claude/GPT: 5h \(cg5h)% · Tuần \(cgWk)%"
         }
-        let agyMenu = NSMenu()
-        let agyMenuItem = NSMenuItem()
-        let agyHosting = MenuHostingView(rootView: AntigravityFullCardView(state: state))
-        self.agyHostingView = agyHosting
-        let agyHeight = agyHosting.fittingSize.height
-        let finalAgyH = (agyHeight > 100 && agyHeight < 1200) ? agyHeight : 540
-        agyHosting.frame = NSRect(x: 0, y: 0, width: 365, height: finalAgyH)
-        agyMenuItem.view = agyHosting
-        agyMenu.addItem(agyMenuItem)
-        agyMenu.addItem(NSMenuItem.separator())
-        
-        let agyAddAccItem = NSMenuItem(title: "Thêm / Đăng nhập lại tài khoản AGY…", action: #selector(self.openAgyAuthClicked), keyEquivalent: "")
-        if let img = NSImage(systemSymbolName: "person.badge.plus", accessibilityDescription: nil) {
-            agyAddAccItem.image = img
+        let addAgy = StatusMenuCommand(title: "Thêm / Đăng nhập lại tài khoản AGY…", symbol: "person.badge.plus", key: "", action: #selector(openAgyAuthClicked))
+        agyHostingView = installStatusMenu(on: agyItem, commands: [addAgy, usage, refresh, settings, quit]) {
+            AntigravityFullCardView(state: state)
         }
-        agyMenu.addItem(agyAddAccItem)
-
-        let agyRefreshItem = NSMenuItem(title: "Làm mới", action: #selector(self.refreshClicked), keyEquivalent: "r")
-        if let img = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil) {
-            agyRefreshItem.image = img
-        }
-        agyMenu.addItem(agyRefreshItem)
-        
-        let agySettings = NSMenuItem(title: "Cài đặt", action: #selector(self.settingsClicked), keyEquivalent: ",")
-        if let img = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil) {
-            agySettings.image = img
-        }
-        agyMenu.addItem(agySettings)
-        
-        let agyQuitItem = NSMenuItem(title: "Thoát", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        if let img = NSImage(systemSymbolName: "xmark.square", accessibilityDescription: nil) {
-            agyQuitItem.image = img
-        }
-        agyMenu.addItem(agyQuitItem)
-        agyMenu.delegate = self
-        agyItem.menu = agyMenu
         
         // 2. Claude Item & Native NSMenu
         claudeItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -2879,45 +3623,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             btn.title = state.claudeHas5h ? " 5h \(c5h)% · W \(c7d)%" : " W \(c7d)%"
             btn.toolTip = state.claudeHas5h ? "Claude Quota (5h: \(c5h)% · W: \(c7d)%)" : "Claude Quota (không giới hạn 5h · W: \(c7d)%)"
         }
-        let claudeMenu = NSMenu()
-        let claudeMenuItem = NSMenuItem()
-        let claudeHosting = MenuHostingView(rootView: ClaudeFullCardView(state: state))
-        self.claudeHostingView = claudeHosting
-        let claudeHeight = claudeHosting.fittingSize.height
-        let finalClaudeH = (claudeHeight > 100 && claudeHeight < 900) ? claudeHeight : 490
-        claudeHosting.frame = NSRect(x: 0, y: 0, width: 365, height: finalClaudeH)
-        claudeMenuItem.view = claudeHosting
-        claudeMenu.addItem(claudeMenuItem)
-        claudeMenu.addItem(NSMenuItem.separator())
-        
-        let claudeAddAccItem = NSMenuItem(title: "Thêm / Cập nhật tài khoản Claude…", action: #selector(self.openClaudeAuthClicked), keyEquivalent: "")
-        if let img = NSImage(systemSymbolName: "person.badge.key", accessibilityDescription: nil) {
-            claudeAddAccItem.image = img
+        let addClaude = StatusMenuCommand(title: "Thêm / Cập nhật tài khoản Claude…", symbol: "person.badge.key", key: "", action: #selector(openClaudeAuthClicked))
+        claudeHostingView = installStatusMenu(on: claudeItem, commands: [addClaude, usage, refresh, settings, quit]) {
+            ClaudeFullCardView(state: state)
         }
-        claudeMenu.addItem(claudeAddAccItem)
-
-        let refreshItem = NSMenuItem(title: "Làm mới", action: #selector(self.refreshClicked), keyEquivalent: "r")
-        if let img = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil) {
-            refreshItem.image = img
-        }
-        claudeMenu.addItem(refreshItem)
-        
-        let settingsItem = NSMenuItem(title: "Cài đặt", action: #selector(self.settingsClicked), keyEquivalent: ",")
-        if let img = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil) {
-            settingsItem.image = img
-        }
-        claudeMenu.addItem(settingsItem)
-        
-        let quitItem = NSMenuItem(title: "Thoát", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        if let img = NSImage(systemSymbolName: "xmark.square", accessibilityDescription: nil) {
-            quitItem.image = img
-        }
-        claudeMenu.addItem(quitItem)
-        claudeMenu.delegate = self
-        claudeItem.menu = claudeMenu
 
         codexItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        codexItem.isVisible = state.codexHasUsableAccounts
         if let btn = codexItem.button {
             if let ic = loadTemplateIcon(name: "codex") {
                 btn.image = ic
@@ -2929,37 +3640,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             btn.title = " 5h \(x5h)% · W \(xWk)%"
             btn.toolTip = "Codex Quota (5h: \(x5h)% · W: \(xWk)%)"
         }
-        let codexMenu = NSMenu()
-        let codexMenuItem = NSMenuItem()
-        let codexHosting = MenuHostingView(rootView: CodexFullCardView(state: state))
-        self.codexHostingView = codexHosting
-        let codexHeight = codexHosting.fittingSize.height
-        let finalCodexH = (codexHeight > 100 && codexHeight < 1000) ? codexHeight : 420
-        codexHosting.frame = NSRect(x: 0, y: 0, width: 365, height: finalCodexH)
-        codexMenuItem.view = codexHosting
-        codexMenu.addItem(codexMenuItem)
-        codexMenu.addItem(NSMenuItem.separator())
-
-        let codexRefreshItem = NSMenuItem(title: "Làm mới", action: #selector(self.refreshClicked), keyEquivalent: "r")
-        if let img = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil) {
-            codexRefreshItem.image = img
+        codexHostingView = installStatusMenu(on: codexItem, commands: [usage, refresh, settings, quit]) {
+            CodexFullCardView(state: state)
         }
-        codexMenu.addItem(codexRefreshItem)
 
-        let codexSettingsItem = NSMenuItem(title: "Cài đặt", action: #selector(self.settingsClicked), keyEquivalent: ",")
-        if let img = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil) {
-            codexSettingsItem.image = img
+        unifiedQuotaItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        unifiedQuotaItem.button?.image = NSImage(systemSymbolName: "chart.bar.fill", accessibilityDescription: "Hạn mức AI")
+        unifiedQuotaItem.button?.toolTip = "Hạn mức AI Orbiter"
+        _ = installStatusMenu(on: unifiedQuotaItem, commands: [usage, refresh, settings, quit]) {
+            UnifiedQuotaMenu(state: state)
         }
-        codexMenu.addItem(codexSettingsItem)
+        updateStatusItemVisibility()
 
-        let codexQuitItem = NSMenuItem(title: "Thoát", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        if let img = NSImage(systemSymbolName: "xmark.square", accessibilityDescription: nil) {
-            codexQuitItem.image = img
-        }
-        codexMenu.addItem(codexQuitItem)
-        codexMenu.delegate = self
-        codexItem.menu = codexMenu
-        
         // 3. Ubuntu Server Hub Item & Native NSMenu (Dedicated MenuBar Module)
         ubuntuItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let btn = ubuntuItem.button {
@@ -2971,38 +3663,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let diskFreeInt = Int(state.sysMetrics.diskFreePercent)
             btn.title = " C \(Int(state.sysMetrics.cpuPercent))% · M \(Int(state.sysMetrics.ramPercent))% · D \(diskFreeInt)%"
         }
-        let ubuntuMenu = NSMenu()
-        let ubuntuMenuItem = NSMenuItem()
-        let ubuntuHosting = MenuHostingView(rootView: UbuntuServerQuickMenuView(state: state, ops: opsModel))
-        self.ubuntuHostingView = ubuntuHosting
-        let ubuntuHeight = ubuntuHosting.fittingSize.height
-        let finalUbuntuH = (ubuntuHeight > 100 && ubuntuHeight < 1000) ? ubuntuHeight : 700
-        ubuntuHosting.frame = NSRect(x: 0, y: 0, width: quickMenuWidth, height: finalUbuntuH)
+        let openOps = StatusMenuCommand(title: "Ops Console: Node, Log, Egress", symbol: "waveform.path.ecg.rectangle", key: "o", action: #selector(openOpsClicked))
+        ubuntuHostingView = installStatusMenu(on: ubuntuItem, width: quickMenuWidth, commands: [openOps, refresh, quit]) {
+            UbuntuServerQuickMenuView(state: state, ops: opsModel)
+        }
         opsModel.refreshStatus()
         opsPollTimer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in self?.opsModel.refreshStatus() }
-        ubuntuMenuItem.view = ubuntuHosting
-        ubuntuMenu.addItem(ubuntuMenuItem)
-        ubuntuMenu.addItem(NSMenuItem.separator())
-        
-        let openOpsItem = NSMenuItem(title: "Ops Console: Node, Log, Egress", action: #selector(self.openOpsClicked), keyEquivalent: "o")
-        if let img = NSImage(systemSymbolName: "waveform.path.ecg.rectangle", accessibilityDescription: nil) {
-            openOpsItem.image = img
-        }
-        ubuntuMenu.addItem(openOpsItem)
-
-        let ubuntuRefreshItem = NSMenuItem(title: "Làm mới", action: #selector(self.refreshClicked), keyEquivalent: "r")
-        if let img = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil) {
-            ubuntuRefreshItem.image = img
-        }
-        ubuntuMenu.addItem(ubuntuRefreshItem)
-        
-        let ubuntuQuitItem = NSMenuItem(title: "Thoát", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        if let img = NSImage(systemSymbolName: "xmark.square", accessibilityDescription: nil) {
-            ubuntuQuitItem.image = img
-        }
-        ubuntuMenu.addItem(ubuntuQuitItem)
-        ubuntuMenu.delegate = self
-        ubuntuItem.menu = ubuntuMenu
         
         state.onUpdate = { [weak self] in
             guard let self = self else { return }
@@ -3032,7 +3698,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 agyBtn.title = " 5h \(disp5h)% · W \(dispWk)%"
                 agyBtn.toolTip = "Antigravity Quota (\(isUsed ? "Đã dùng" : "Còn lại")):\n• Gemini: 5h \(gem5h)% · Tuần \(gemWk)%\n• Claude/GPT: 5h \(cg5h)% · Tuần \(cgWk)%"
             }
-            self.codexItem.isVisible = self.state.codexHasUsableAccounts
+            self.updateStatusItemVisibility()
             if self.state.codexHasUsableAccounts, let cBtn = self.codexItem.button {
                 if cBtn.image == nil {
                     cBtn.image = loadTemplateIcon(name: "codex")
@@ -3042,7 +3708,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let x5h = isUsed ? self.state.codexUsed5h : self.state.codexRemaining5h
                 let xWk = isUsed ? self.state.codexUsedWeekly : self.state.codexRemainingWeekly
                 cBtn.title = " 5h \(x5h)% · W \(xWk)%"
-                cBtn.toolTip = "Codex Quota (\(isUsed ? "Đã dùng" : "Còn lại")): 5h \(x5h)% · Tuần \(xWk)% (\(self.state.codexEmail))"
+                cBtn.toolTip = "Codex Quota (\(isUsed ? "Đã dùng" : "Còn lại")): 5h \(x5h)% · Tuần \(xWk)% (\(self.state.displayAccount(self.state.codexEmail, provider: .codex)))"
             }
             if let uBtn = self.ubuntuItem.button {
                 if uBtn.image == nil {
@@ -3063,6 +3729,31 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateTimer()
     }
     
+    func updateStatusItemVisibility() {
+        claudeItem.isVisible = !state.mergeAIMenus
+        agyItem.isVisible = !state.mergeAIMenus
+        codexItem.isVisible = !state.mergeAIMenus && state.codexHasUsableAccounts
+        unifiedQuotaItem.isVisible = state.mergeAIMenus
+    }
+
+    @objc func openUsageClicked() {
+        if usageWindow == nil {
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 650, height: 520),
+                styleMask: [.titled, .closable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            window.title = "Sử dụng · Orbiter"
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: UsageDashboardView(state: state))
+            window.center()
+            usageWindow = window
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        usageWindow?.makeKeyAndOrderFront(nil)
+    }
+
     @objc func openOpsClicked() {
         openOpsWindow()
     }
@@ -3072,7 +3763,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         timer?.invalidate()
         let interval = Double(state.refreshInterval)
         timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-            self?.state.fetchData()
+            self?.state.fetchData(queueIfBusy: false)
         }
         
         // 2. Continuous Telemetry Timer (for Menubar C % · M % · P real-time updates)
@@ -3083,7 +3774,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
     
-    @objc func refreshClicked() { state.fetchData() }
+    @objc func refreshClicked() { state.fetchData(queueIfBusy: false) }
+
+    func openProviderStatus(_ url: URL) {
+        trackingStatusMenu?.cancelTracking()
+        DispatchQueue.main.async { NSWorkspace.shared.open(url) }
+    }
 
     @objc func openClaudeAuthClicked() {
         openAccountAuth(provider: .claude)
@@ -3100,6 +3796,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         consoleKeyId: String? = nil,
         projectId: String? = nil
     ) {
+        unifiedQuotaItem?.menu?.cancelTracking()
         claudeItem?.menu?.cancelTracking()
         agyItem?.menu?.cancelTracking()
         if let old = accountAuthWindow {
@@ -3125,9 +3822,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }))
         window.contentView = hosting
         if let cid = consoleKeyId, !cid.isEmpty {
-            window.title = "Cập nhật Console API Key · \(cid)"
+            window.title = "Cập nhật Console API Key"
         } else if let em = email, !em.isEmpty {
-            window.title = "Cập nhật \(provider.displayName) · \(em)"
+            window.title = "Cập nhật \(provider.displayName)"
         } else {
             window.title = "Thêm tài khoản \(provider.displayName)"
         }
@@ -3141,7 +3838,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func confirmAgySwitch(to email: String) {
         let alert = NSAlert()
         alert.messageText = "Chuyển tài khoản Antigravity ưu tiên?"
-        alert.informativeText = "Đặt \(email) làm tài khoản Antigravity (Gemini) số #1 trên node."
+        alert.informativeText = "Đặt \(state.displayAccount(email, provider: .antigravity)) làm tài khoản Antigravity (Gemini) số #1 trên node."
         alert.alertStyle = .informational
         alert.addButton(withTitle: "Đặt làm #1")
         alert.addButton(withTitle: "Hủy bỏ")
@@ -3150,7 +3847,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         state.setAgyPrimary(email: email) { msg in
             let err = NSAlert()
             err.messageText = "Không chuyển được tài khoản AGY"
-            err.informativeText = msg
+            err.informativeText = self.state.maskEmails(msg, provider: .antigravity)
             err.alertStyle = .critical
             NSApp.activate(ignoringOtherApps: true)
             err.runModal()
@@ -3160,7 +3857,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func confirmAgyToggleEnabled(email: String, enable: Bool) {
         let alert = NSAlert()
         alert.messageText = enable ? "Bật tài khoản AGY?" : "Tắt tài khoản AGY?"
-        alert.informativeText = enable ? "\(email)\n\nCho phép CLIProxy dùng lại tài khoản này." : "\(email)\n\nTạm ngưng tài khoản này trong pool Antigravity."
+        alert.informativeText = enable ? "\(state.displayAccount(email, provider: .antigravity))\n\nCho phép CLIProxy dùng lại tài khoản này." : "\(state.displayAccount(email, provider: .antigravity))\n\nTạm ngưng tài khoản này trong pool Antigravity."
         alert.alertStyle = enable ? .informational : .warning
         alert.addButton(withTitle: enable ? "Bật" : "Tắt")
         alert.addButton(withTitle: "Hủy bỏ")
@@ -3169,7 +3866,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         state.setAgyEnabled(email: email, enabled: enable) { msg in
             let err = NSAlert()
             err.messageText = enable ? "Không bật được tài khoản AGY" : "Không tắt được tài khoản AGY"
-            err.informativeText = msg
+            err.informativeText = self.state.maskEmails(msg, provider: .antigravity)
             err.alertStyle = .critical
             NSApp.activate(ignoringOtherApps: true)
             err.runModal()
@@ -3179,7 +3876,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func confirmCodexSwitch(to email: String) {
         let alert = NSAlert()
         alert.messageText = "Chuyển tài khoản Codex ưu tiên?"
-        alert.informativeText = "Đặt \(email) làm tài khoản Codex số #1 trên node."
+        alert.informativeText = "Đặt \(state.displayAccount(email, provider: .codex)) làm tài khoản Codex số #1 trên node."
         alert.alertStyle = .informational
         alert.addButton(withTitle: "Đặt làm #1")
         alert.addButton(withTitle: "Hủy bỏ")
@@ -3188,7 +3885,46 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         state.setCodexPrimary(email: email) { msg in
             let err = NSAlert()
             err.messageText = "Không chuyển được tài khoản Codex"
-            err.informativeText = msg
+            err.informativeText = self.state.maskEmails(msg, provider: .codex)
+            err.alertStyle = .critical
+            NSApp.activate(ignoringOtherApps: true)
+            err.runModal()
+        }
+    }
+
+    func confirmResetCooldown(email: String, provider: String, authIndex: String, summary: String) {
+        let alert = NSAlert()
+        alert.messageText = "Xóa cooldown trên CLIProxy?"
+        let detail = summary.isEmpty ? "Đặt lại toàn bộ trạng thái cooldown của credential này." : "Cooldown hiện tại: \(summary)"
+        alert.informativeText = "\(state.displayAccount(email, provider: provider == "claude" ? .claude : (provider == "codex" ? .codex : .antigravity)))\n\n\(detail)\n\nChỉ nên xóa nếu tài khoản đã nâng gói, vừa đăng nhập lại hoặc hết quota nhầm."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Xóa cooldown")
+        alert.addButton(withTitle: "Hủy bỏ")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        state.resetRoutingCooldown(authIndex: authIndex, email: email, provider: provider) { msg in
+            let err = NSAlert()
+            err.messageText = "Không xóa được cooldown"
+            err.informativeText = self.state.maskEmails(msg, provider: provider == "claude" ? .claude : (provider == "codex" ? .codex : .antigravity))
+            err.alertStyle = .critical
+            NSApp.activate(ignoringOtherApps: true)
+            err.runModal()
+        }
+    }
+
+    func confirmConsumeResetCredit(provider: String, email: String, credits: ResetCreditsInfo) {
+        let alert = NSAlert()
+        alert.messageText = "Dùng 1 Limit Reset Credit?"
+        alert.informativeText = "\(state.displayAccount(email, provider: provider == "claude" ? .claude : .codex))\n\nLoại: \(credits.programDisplayName)\nCòn lại: \(credits.availableCount) credit · \(credits.expirySummary)\n\nThao tác này gửi yêu cầu reset trực tiếp tới nhà cung cấp và KHÔNG thể hoàn tác. CLIProxy cũng sẽ tự xóa cooldown cục bộ sau khi reset thành công."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Xác nhận dùng Reset")
+        alert.addButton(withTitle: "Hủy bỏ")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        state.consumeProviderResetCredit(provider: provider, email: email, credits: credits) { msg in
+            let err = NSAlert()
+            err.messageText = "Không kích hoạt được Reset Credit"
+            err.informativeText = self.state.maskEmails(msg, provider: provider == "claude" ? .claude : .codex)
             err.alertStyle = .critical
             NSApp.activate(ignoringOtherApps: true)
             err.runModal()
@@ -3198,7 +3934,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func confirmCodexToggleEnabled(email: String, enable: Bool) {
         let alert = NSAlert()
         alert.messageText = enable ? "Bật tài khoản Codex?" : "Tắt tài khoản Codex?"
-        alert.informativeText = enable ? "\(email)\n\nCho phép CLIProxy dùng lại tài khoản này." : "\(email)\n\nTạm ngưng tài khoản này trong pool Codex."
+        alert.informativeText = enable ? "\(state.displayAccount(email, provider: .codex))\n\nCho phép CLIProxy dùng lại tài khoản này." : "\(state.displayAccount(email, provider: .codex))\n\nTạm ngưng tài khoản này trong pool Codex."
         alert.alertStyle = enable ? .informational : .warning
         alert.addButton(withTitle: enable ? "Bật" : "Tắt")
         alert.addButton(withTitle: "Hủy bỏ")
@@ -3207,7 +3943,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         state.setCodexEnabled(email: email, enabled: enable) { msg in
             let err = NSAlert()
             err.messageText = enable ? "Không bật được tài khoản Codex" : "Không tắt được tài khoản Codex"
-            err.informativeText = msg
+            err.informativeText = self.state.maskEmails(msg, provider: .codex)
             err.alertStyle = .critical
             NSApp.activate(ignoringOtherApps: true)
             err.runModal()
@@ -3248,8 +3984,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let alert = NSAlert()
         alert.messageText = enable ? "Bật lại account?" : "Tắt account?"
         alert.informativeText = enable
-            ? "\(email)\n\nCLIProxy sẽ dùng lại account này theo thứ tự ưu tiên."
-            : "\(email)\n\nCLIProxy sẽ không dùng account này cho tới khi bật lại."
+            ? "\(state.displayAccount(email, provider: .claude))\n\nCLIProxy sẽ dùng lại account này theo thứ tự ưu tiên."
+            : "\(state.displayAccount(email, provider: .claude))\n\nCLIProxy sẽ không dùng account này cho tới khi bật lại."
         alert.alertStyle = enable ? .informational : .warning
         alert.addButton(withTitle: enable ? "Bật" : "Tắt")
         alert.addButton(withTitle: "Hủy bỏ")
@@ -3258,7 +3994,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         state.setEnabled(email: email, enabled: enable) { message in
             let err = NSAlert()
             err.messageText = enable ? "Không bật được account" : "Không tắt được account"
-            err.informativeText = message
+            err.informativeText = self.state.maskEmails(message, provider: .claude)
             err.alertStyle = .critical
             NSApp.activate(ignoringOtherApps: true)
             err.runModal()
@@ -3270,7 +4006,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if state.routeRows.first(where: { $0.id == email })?.isDisabled == true {
             let alert = NSAlert()
             alert.messageText = "Account đang tắt"
-            alert.informativeText = "\(email)\n\nBật account trước rồi mới đặt làm #1."
+            alert.informativeText = "\(state.displayAccount(email, provider: .claude))\n\nBật account trước rồi mới đặt làm #1."
             alert.alertStyle = .informational
             NSApp.activate(ignoringOtherApps: true)
             alert.runModal()
@@ -3278,7 +4014,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let alert = NSAlert()
         alert.messageText = "Xác nhận chuyển đổi tài khoản đang dùng"
-        alert.informativeText = "Bạn có chắc chắn muốn chuyển tài khoản ưu tiên số 1 sang:\n\n\(email)\n\nThao tác này sẽ thiết lập tài khoản này lên đầu chuỗi điều phối (selector drain order) của CLIProxy."
+        alert.informativeText = "Bạn có chắc chắn muốn chuyển tài khoản ưu tiên số 1 sang:\n\n\(state.displayAccount(email, provider: .claude))\n\nThao tác này sẽ thiết lập tài khoản này lên đầu chuỗi điều phối (selector drain order) của CLIProxy."
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Chuyển tài khoản")
         alert.addButton(withTitle: "Hủy bỏ")

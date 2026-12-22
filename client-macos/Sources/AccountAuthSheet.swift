@@ -594,7 +594,16 @@ final class AccountAuthViewModel: ObservableObject {
 
 struct AccountAuthView: View {
     @ObservedObject var vm: AccountAuthViewModel
+    @ObservedObject private var quota: QuotaState
     let onClose: () -> Void
+
+    init(vm: AccountAuthViewModel, onClose: @escaping () -> Void) {
+        self.vm = vm
+        self.quota = vm.state
+        self.onClose = onClose
+    }
+
+    private var provider: AIProvider { vm.provider == .claude ? .claude : .antigravity }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -606,11 +615,11 @@ struct AccountAuthView: View {
                     Text(vm.isAddNew ? "Thêm tài khoản \(vm.provider.displayName)" : "Cập nhật \(vm.provider.displayName)")
                         .font(.headline)
                     if !vm.email.isEmpty && !vm.isAddNew {
-                        Text(vm.email)
+                        Text(quota.displayAccount(vm.email, provider: provider))
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     } else if !vm.consoleKeyId.isEmpty {
-                        Text("Console key: \(vm.consoleKeyId)")
+                        Text("Console key: \(quota.maskEmails(vm.consoleKeyId, provider: provider))")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
@@ -649,7 +658,7 @@ struct AccountAuthView: View {
             if !vm.statusText.isEmpty {
                 HStack(spacing: 8) {
                     ProgressView().scaleEffect(0.75)
-                    Text(vm.statusText)
+                    Text(quota.maskEmails(vm.statusText, provider: provider))
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -660,7 +669,7 @@ struct AccountAuthView: View {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(Color(nsColor: .systemRed))
-                    Text(vm.errorText)
+                    Text(quota.maskEmails(vm.errorText, provider: provider))
                         .font(.footnote)
                         .foregroundStyle(Color(nsColor: .systemRed))
                         .fixedSize(horizontal: false, vertical: true)
@@ -674,7 +683,7 @@ struct AccountAuthView: View {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(Color(nsColor: .systemGreen))
-                    Text(vm.successText)
+                    Text(quota.maskEmails(vm.successText, provider: provider))
                         .font(.footnote)
                         .foregroundStyle(Color(nsColor: .systemGreen))
                         .fixedSize(horizontal: false, vertical: true)
@@ -712,8 +721,11 @@ struct AccountAuthView: View {
                 Text("Email tài khoản Claude")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                TextField("vd: projecttoncorporation@gmail.com", text: $vm.email)
-                    .textFieldStyle(.roundedBorder)
+                if quota.hideAccountEmails {
+                    SecureField("Email", text: $vm.email).textFieldStyle(.roundedBorder)
+                } else {
+                    TextField("Email", text: $vm.email).textFieldStyle(.roundedBorder)
+                }
             }
 
             VStack(alignment: .leading, spacing: 4) {
