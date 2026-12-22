@@ -355,6 +355,21 @@ def _write_accounts(data):
     _write_json_atomic(ACCOUNTS_FILE, data, mode=0o600)
 
 
+def _clear_credential_cooldown(auth_file, email=None, provider=None):
+    for attempt in range(2):
+        try:
+            mgmt.reset_cooldown(auth_file=auth_file, email=email, provider=provider, timeout=5)
+            return True
+        except mgmt.MgmtError as e:
+            if e.status == 404 and attempt == 0:
+                time.sleep(0.35)
+                continue
+            return False
+        except OSError:
+            return False
+    return False
+
+
 def _email_from_filename(filename, prefix):
     stem = filename[len(prefix):-5] if filename.startswith(prefix) and filename.endswith(".json") else ""
     return stem if "@" in stem else ""
@@ -419,6 +434,7 @@ def _finalize(job):
                     os.remove(os.path.join(AUTH_PAUSED_DIR, paused))
                 except OSError:
                     pass
+        cooldown_cleared = _clear_credential_cooldown(target, email=email, provider=prov)
         wanted = (job["email"] or "").lower()
         return {
             "ok": True,
@@ -428,6 +444,7 @@ def _finalize(job):
             "status": "active",
             "newAccount": info is None,
             "emailMismatch": bool(wanted and wanted != email.lower()),
+            "cooldownCleared": cooldown_cleared,
         }
     except ReauthError as e:
         return {"ok": False, "error": e.message}
@@ -548,6 +565,7 @@ def update_setup_token(email, token, probe=True):
     if email not in ordered:
         ordered.append(email)
     _write_accounts(accounts_doc)
+    cooldown_cleared = _clear_credential_cooldown(filename, email=email, provider="claude")
 
     return {
         "ok": True,
@@ -558,4 +576,5 @@ def update_setup_token(email, token, probe=True):
         "probeStatus": probe_status,
         "newAccount": new_account,
         "newFile": is_new_file,
+        "cooldownCleared": cooldown_cleared,
     }

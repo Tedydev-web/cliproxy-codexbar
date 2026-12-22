@@ -16,7 +16,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 from core import mgmt
 from core.config import ACCOUNTS_FILE, AUTH_DIR, CLIPROXY_HOME, get_agy_auth_file, AGY_CACHE_SEC, AGY_USER_AGENT, AGY_HUB_USER_AGENT
-from core.utils import fmt_relative_reset_from_iso, fmt_local_datetime, parse_iso_datetime
+from core.cooldown import empty_cooldown_info, summarize_auth_cooldowns
+from core.utils import fmt_relative_reset_from_iso, fmt_local_datetime, parse_iso_datetime, iso_timestamp
 
 WEEKLY_HORIZON_HOURS = 36
 TIER_CACHE_SEC = 6 * 3600
@@ -152,7 +153,7 @@ def fold_quota(groups, buckets, now=None):
         for b in grp.get("buckets", []):
             b_id = b.get("bucketId", "")
             window = b.get("window")
-            value = (int(round(b.get("remainingFraction", 1.0) * 100)), fmt_relative_reset_from_iso(b.get("resetTime", "")))
+            value = (int(round(b.get("remainingFraction", 1.0) * 100)), fmt_relative_reset_from_iso(b.get("resetTime", "")), iso_timestamp(b.get("resetTime")))
             if b_id == "gemini-5h" or ("gemini" in grp_name and window == "5h"):
                 out["g5"] = value
             elif b_id == "gemini-weekly" or ("gemini" in grp_name and window == "weekly"):
@@ -170,7 +171,7 @@ def fold_quota(groups, buckets, now=None):
                 continue
             key = "gw" if hours >= WEEKLY_HORIZON_HOURS else "g5"
             if out[key] is None:
-                out[key] = (int(round(b.get("remainingFraction", 1.0) * 100)), fmt_relative_reset_from_iso(b.get("resetTime", "")))
+                out[key] = (int(round(b.get("remainingFraction", 1.0) * 100)), fmt_relative_reset_from_iso(b.get("resetTime", "")), iso_timestamp(b.get("resetTime")))
     return out
 
 class AntigravityProvider:
@@ -538,10 +539,10 @@ class AntigravityProvider:
 
         all_groups = (summary_data.get("groups", []) or []) + (prod_summary.get("groups", []) or [])
         folded = fold_quota(all_groups, quota_data.get("buckets", []))
-        gemini_5h_rem, gemini_5h_rel = folded["g5"] or (gemini_5h_rem, gemini_5h_rel)
-        gemini_wk_rem, gemini_wk_rel = folded["gw"] or (gemini_wk_rem, gemini_wk_rel)
-        claude_5h_rem, claude_5h_rel = folded["c5"] or (claude_5h_rem, claude_5h_rel)
-        claude_wk_rem, claude_wk_rel = folded["cw"] or (claude_wk_rem, claude_wk_rel)
+        gemini_5h_rem, gemini_5h_rel, gemini_5h_ts = folded["g5"] or (gemini_5h_rem, gemini_5h_rel, 0)
+        gemini_wk_rem, gemini_wk_rel, gemini_wk_ts = folded["gw"] or (gemini_wk_rem, gemini_wk_rel, 0)
+        claude_5h_rem, claude_5h_rel, claude_5h_ts = folded["c5"] or (claude_5h_rem, claude_5h_rel, 0)
+        claude_wk_rem, claude_wk_rel, claude_wk_ts = folded["cw"] or (claude_wk_rem, claude_wk_rel, 0)
         claude_5h_rel = claude_5h_rel or "5h 0m"
         if not gemini_5h_rel and not is_probe_error:
             gemini_5h_rel = "5h 0m"
@@ -591,27 +592,40 @@ class AntigravityProvider:
             "has_hydrogen": caps["has_hydrogen"],
             "model_tags": caps["model_tags"],
             "quota_loaded": has_quota_resp,
+            "quota_observed_at": int(time.time()) if has_quota_resp and not is_probe_error and any(folded.values()) else 0,
             "is_available": is_available,
             "is_probe_error": is_probe_error,
             "error_hint": error_hint,
             "gemini_5h_remaining": gemini_5h_rem,
             "gemini_5h_used": 100 - gemini_5h_rem,
             "gemini_5h_reset": gemini_5h_rel,
+            "gemini_5h_reset_ts": gemini_5h_ts,
             "gemini_weekly_remaining": gemini_wk_rem,
             "gemini_weekly_used": 100 - gemini_wk_rem,
             "gemini_weekly_reset": gemini_wk_rel,
+            "gemini_weekly_reset_ts": gemini_wk_ts,
             "claude_5h_remaining": claude_5h_rem,
             "claude_5h_reset": claude_5h_rel,
+            "claude_5h_reset_ts": claude_5h_ts,
             "claude_weekly_remaining": claude_wk_rem,
             "claude_weekly_reset": claude_wk_rel,
+            "claude_weekly_reset_ts": claude_wk_ts,
             "models": models_list,
         }
+
+    def _mgmt_credentials_payload(self):
+        try:
+            data = mgmt.request("credentials", timeout=2.5)
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
 
     def get_quota(self):
         now = time.time()
         if self._cache_data and (now - self._last_probe_time < AGY_CACHE_SEC):
             return self._cache_data
 
+        cooldown_map = summarize_auth_cooldowns(AUTH_DIR, self._mgmt_credentials_payload())
         accounts = self.list_accounts()
         if not accounts:
             auth_file = get_agy_auth_file()
@@ -656,9 +670,13 @@ class AntigravityProvider:
         for idx, acc in enumerate(accounts):
             key = acc["email"].lower()
             p = probed_by_email.get(key)
+            cd = cooldown_map.get(acc["file"], empty_cooldown_info())
             if p is not None and not acc["is_paused"] and not acc["disabled"]:
+                quota_avail = bool(p["is_available"])
+                is_avail = quota_avail and not cd["has_credential_wide_cooldown"]
                 enriched_accounts.append({
                     **acc,
+                    **cd,
                     "project_id": p["project_id"] or acc["project_id"],
                     "priority": idx + 1,
                     "tier": p["tier"],
@@ -667,7 +685,15 @@ class AntigravityProvider:
                     "has_hydrogen": p["has_hydrogen"],
                     "model_tags": p["model_tags"],
                     "quota_loaded": p["quota_loaded"],
-                    "is_available": p["is_available"],
+                    "quota_observed_at": p.get("quota_observed_at", 0),
+                    "gemini_5h_reset_ts": p.get("gemini_5h_reset_ts", 0),
+                    "gemini_weekly_reset_ts": p.get("gemini_weekly_reset_ts", 0),
+                    "claude_5h_reset_ts": p.get("claude_5h_reset_ts", 0),
+                    "claude_weekly_reset_ts": p.get("claude_weekly_reset_ts", 0),
+                    "claude_5h_used": 100 - p["claude_5h_remaining"],
+                    "claude_weekly_used": 100 - p["claude_weekly_remaining"],
+                    "quota_available": quota_avail,
+                    "is_available": is_avail,
                     "is_probe_error": p["is_probe_error"],
                     "error_hint": p["error_hint"],
                     "gemini_5h_remaining": p["gemini_5h_remaining"],
@@ -680,9 +706,11 @@ class AntigravityProvider:
             else:
                 enriched_accounts.append({
                     **acc,
+                    **cd,
                     "priority": idx + 1,
                     "tier": acc.get("tier") or "Pro",
                     "quota_loaded": False,
+                    "quota_available": False,
                     "is_available": False,
                     "is_probe_error": False,
                     "error_hint": "",
@@ -695,6 +723,9 @@ class AntigravityProvider:
                 })
 
         active_key = next(
+            (a["email"].lower() for a in enriched_accounts if not a["is_paused"] and not a["disabled"] and a["is_available"] and not a["in_cooldown"]),
+            None,
+        ) or next(
             (a["email"].lower() for a in enriched_accounts if not a["is_paused"] and not a["disabled"] and a["is_available"]),
             None,
         ) or first_enabled_email or enriched_accounts[0]["email"].lower()

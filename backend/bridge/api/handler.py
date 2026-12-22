@@ -8,9 +8,43 @@ import urllib.parse
 import hmac
 import hashlib
 import subprocess
+import threading
 from http.server import BaseHTTPRequestHandler
+from core import mgmt
 from core.config import MGMT_SECRET, WIDGET_DIR, WIDGET_FILES
 from providers import reauth
+
+ORBITER_NOTIFY_BIN = os.environ.get("ORBITER_NOTIFY_BIN", "/usr/local/bin/orbiter-notify")
+
+
+def _notify_reset_credit_used(provider, email, result):
+    notify_bin = os.environ.get("ORBITER_NOTIFY_BIN", ORBITER_NOTIFY_BIN)
+    if not notify_bin or not os.path.isfile(notify_bin):
+        return False
+    label = "Claude" if provider == "claude" else ("Codex" if provider == "codex" else provider)
+    program = str(result.get("program") or "").strip()
+    cooldown_text = "Đã xóa" if result.get("cooldown_cleared") else "Chưa xóa / không có"
+    cmd = [
+        notify_bin,
+        "--event", "reset_credit_used",
+        "--state", "fire",
+        "--var", f"provider={label}",
+        "--var", f"account={email}",
+        "--field", f"Provider={label}",
+        "--field", f"Tài khoản={email}",
+        "--field", f"Xóa cooldown={cooldown_text}",
+    ]
+    if program:
+        cmd += ["--field", f"Chương trình={program}"]
+
+    def _run():
+        try:
+            subprocess.run(cmd, timeout=20, check=False)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    threading.Thread(target=_run, daemon=True).start()
+    return True
 
 class BridgeApiHandler(BaseHTTPRequestHandler):
     timeout = 15
@@ -112,8 +146,10 @@ class BridgeApiHandler(BaseHTTPRequestHandler):
             if isinstance(res, dict) and res.get("ok"):
                 if self.agy_provider and hasattr(self.agy_provider, "invalidate_cache"):
                     self.agy_provider.invalidate_cache()
-                if self.claude_provider and hasattr(self.claude_provider, "_cache_ts"):
-                    self.claude_provider._cache_ts = 0
+                if self.claude_provider and hasattr(self.claude_provider, "_last_probe_time"):
+                    self.claude_provider._last_probe_time = 0
+                if self.codex_provider and hasattr(self.codex_provider, "invalidate_cache"):
+                    self.codex_provider.invalidate_cache()
             self.send_json(200, res)
         except reauth.ReauthError as e:
             self.send_json(e.status, {"ok": False, "error": e.message})
@@ -437,6 +473,69 @@ class BridgeApiHandler(BaseHTTPRequestHandler):
                 return
             status, result = self.codex_provider.set_account_enabled(req_data.get("email"), enabled)
             self.send_json(status, result)
+
+        elif self.path.startswith("/v1/routing-cooldown-reset"):
+            try:
+                res = mgmt.reset_cooldown(
+                    auth_index=req_data.get("auth_index"),
+                    auth_file=req_data.get("auth_file") or req_data.get("file"),
+                    email=req_data.get("email"),
+                    provider=req_data.get("provider"),
+                    reset_all=bool(req_data.get("all", False)),
+                )
+            except mgmt.MgmtError as e:
+                status = e.status if 400 <= e.status < 500 else 502
+                self.send_json(status, {"ok": False, "error": str(e)})
+                return
+            except OSError as e:
+                self.send_json(502, {"ok": False, "error": f"CLIProxy không phản hồi: {e}"})
+                return
+            if self.agy_provider and hasattr(self.agy_provider, "invalidate_cache"):
+                self.agy_provider.invalidate_cache()
+            if self.claude_provider and hasattr(self.claude_provider, "_last_probe_time"):
+                self.claude_provider._last_probe_time = 0
+            if self.codex_provider and hasattr(self.codex_provider, "invalidate_cache"):
+                self.codex_provider.invalidate_cache()
+            self.send_json(200, res)
+
+        elif self.path.startswith("/v1/provider-reset-credit"):
+            provider = str(req_data.get("provider") or "").strip().lower()
+            email = str(req_data.get("email") or "").strip()
+            if not provider or not email:
+                self.send_json(400, {"ok": False, "error": "Cần cung cấp 'provider' và 'email'"})
+                return
+            if provider == "codex":
+                if not self.codex_provider:
+                    self.send_json(503, {"ok": False, "error": "Codex provider unavailable"})
+                    return
+                status, res = self.codex_provider.consume_reset_credit(
+                    email=email,
+                    credit_id=req_data.get("credit_id"),
+                    request_id=req_data.get("request_id"),
+                )
+            elif provider == "claude":
+                if not self.claude_provider:
+                    self.send_json(503, {"ok": False, "error": "Claude provider unavailable"})
+                    return
+                status, res = self.claude_provider.consume_reset_credit(
+                    email=email,
+                    program=req_data.get("program") or "cedar_ember",
+                    grant_id=req_data.get("grant_id") or req_data.get("credit_id"),
+                    request_id=req_data.get("request_id"),
+                )
+            else:
+                self.send_json(400, {"ok": False, "error": f"Provider '{provider}' không hỗ trợ Limit Reset Credits"})
+                return
+            if res.get("ok"):
+                cooldown_cleared = False
+                try:
+                    mgmt.reset_cooldown(email=email, provider=provider)
+                    cooldown_cleared = True
+                except Exception:
+                    cooldown_cleared = False
+                res["cooldown_cleared"] = cooldown_cleared
+                _notify_reset_credit_used(provider, email, res)
+            self.send_json(status, res)
 
         else:
             self.send_json(404, {"error": "Endpoint not found"})

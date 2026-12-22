@@ -8,7 +8,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 from core import mgmt
 from core.config import ACCOUNTS_FILE, AUTH_DIR, CLIPROXY_HOME
+from core.cooldown import empty_cooldown_info, summarize_auth_cooldowns
 from core.utils import fmt_relative_reset_from_ts, parse_iso_datetime
+from providers.reset_credits import consume_codex_reset_credit, fetch_codex_reset_credits
 
 CODEX_CACHE_SEC = 90
 CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
@@ -150,11 +152,15 @@ class CodexPoolProvider:
         doc = self._read_accounts_doc()
         return list(doc.get("providers", {}).get("codex", {}).get("drainOrder", {}).get("orderedIds", []))
 
-    def _mgmt_credentials_map(self):
+    def _mgmt_credentials_payload(self):
         try:
             data = mgmt.request("credentials", timeout=2.5)
+            return data if isinstance(data, dict) else {"files": []}
         except Exception:
-            return {}
+            return {"files": []}
+
+    def _mgmt_credentials_map(self):
+        data = self._mgmt_credentials_payload()
         out = {}
         for item in data.get("files", []):
             name = str(item.get("name") or "")
@@ -287,8 +293,11 @@ class CodexPoolProvider:
                 "token_invalid": False,
                 "error_hint": "Không đọc được rate_limit từ wham/usage",
             }
+        reset_credits = fetch_codex_reset_credits(token, account_id=str(acc_id or ""))
         return {
             **parsed,
+            "quota_observed_at": int(time.time()),
+            "reset_credits": reset_credits,
             "quota_loaded": True,
             "is_probe_error": False,
             "token_invalid": False,
@@ -300,6 +309,8 @@ class CodexPoolProvider:
         if not force and self._cache_data is not None and (now - self._last_probe_time < CODEX_CACHE_SEC):
             return self._cache_data
 
+        creds_payload = self._mgmt_credentials_payload()
+        cooldown_map = summarize_auth_cooldowns(AUTH_DIR, creds_payload)
         accounts = self.list_accounts()
         if not accounts:
             empty = {
@@ -342,19 +353,21 @@ class CodexPoolProvider:
         for idx, acc in enumerate(accounts):
             key = acc["email"].lower()
             p = probed_by_email.get(key)
+            cd = cooldown_map.get(acc["file"], empty_cooldown_info())
             if p is not None and not acc["is_paused"] and not acc["disabled"]:
                 if not p.get("is_probe_error"):
                     self._per_account_cache[key] = p
                 elif not p.get("token_invalid") and key in self._per_account_cache:
                     prev = self._per_account_cache[key]
-                    p = {**prev, "is_probe_error": False, "error_hint": p.get("error_hint", "")}
+                    p = {**prev, "quota_stale": True, "error_hint": p.get("error_hint", "")}
 
                 token_invalid = bool(p.get("token_invalid"))
                 is_usable = not token_invalid
                 used_5h = int(p.get("used_5h", 0))
                 used_wk = int(p.get("used_weekly", 0))
-                is_available = is_usable and not p.get("is_probe_error") and used_5h < 100 and used_wk < 100
+                is_available = is_usable and not p.get("is_probe_error") and used_5h < 100 and used_wk < 100 and not cd["has_credential_wide_cooldown"]
                 enriched.append({
+                    **cd,
                     "email": acc["email"],
                     "file": acc["file"],
                     "account_id": acc["account_id"],
@@ -365,6 +378,9 @@ class CodexPoolProvider:
                     "is_usable": is_usable,
                     "is_available": is_available,
                     "quota_loaded": bool(p.get("quota_loaded")),
+                    "quota_observed_at": p.get("quota_observed_at", 0),
+                    "quota_stale": bool(p.get("quota_stale")),
+                    "reset_credits_status": ("stale" if p.get("quota_stale") else "known") if p.get("reset_credits") is not None else "unknown",
                     "is_probe_error": bool(p.get("is_probe_error")),
                     "error_hint": str(p.get("error_hint") or ""),
                     "used_5h": used_5h,
@@ -375,9 +391,11 @@ class CodexPoolProvider:
                     "remaining_weekly": int(p.get("remaining_weekly", max(0, 100 - used_wk))),
                     "reset_weekly": str(p.get("reset_weekly") or ""),
                     "reset_weekly_ts": int(p.get("reset_weekly_ts") or 0),
+                    "reset_credits": p.get("reset_credits"),
                 })
             else:
                 enriched.append({
+                    **cd,
                     "email": acc["email"],
                     "file": acc["file"],
                     "account_id": acc["account_id"],
@@ -402,7 +420,8 @@ class CodexPoolProvider:
 
         usable_accounts = [a for a in enriched if a["is_usable"]]
         active = (
-            next((a for a in usable_accounts if a["is_available"]), None)
+            next((a for a in usable_accounts if a["is_available"] and not a["in_cooldown"]), None)
+            or next((a for a in usable_accounts if a["is_available"]), None)
             or (usable_accounts[0] if usable_accounts else enriched[0])
         )
 
@@ -418,6 +437,7 @@ class CodexPoolProvider:
             "used_weekly": active["used_weekly"],
             "remaining_weekly": active["remaining_weekly"],
             "reset_weekly": active["reset_weekly"],
+            "reset_credits": active.get("reset_credits"),
             "accounts": enriched,
         }
         self._cache_data = result
@@ -486,3 +506,28 @@ class CodexPoolProvider:
             pass
         self.invalidate_cache()
         return 200, {"ok": True, "email": acc["email"], "enabled": bool(enabled)}
+
+    def consume_reset_credit(self, email, credit_id=None, request_id=None):
+        acc = self._find_account(email)
+        if not acc:
+            return 404, {"ok": False, "error": f"Không tìm thấy tài khoản Codex '{email}'"}
+        if acc["is_paused"]:
+            return 409, {"ok": False, "error": f"Tài khoản '{acc['email']}' đang bị cách ly"}
+        path = os.path.join(AUTH_DIR, acc["file"])
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                d = json.load(f)
+        except (OSError, ValueError) as e:
+            return 500, {"ok": False, "error": f"Không đọc được file credential Codex: {e}"}
+        token = d.get("access_token")
+        acc_id = str(d.get("account_id") or acc.get("account_id") or "")
+        status, res = consume_codex_reset_credit(
+            token,
+            account_id=acc_id,
+            credit_id=credit_id,
+            request_id=request_id,
+        )
+        if res.get("ok"):
+            self._per_account_cache.pop(acc["email"].lower(), None)
+            self.invalidate_cache()
+        return status, res

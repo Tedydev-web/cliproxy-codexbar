@@ -12,6 +12,14 @@ def parse_iso_datetime(iso_str):
     except Exception:
         return None
 
+def iso_timestamp(value):
+    dt = parse_iso_datetime(value)
+    if dt is None:
+        return 0
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return max(0, int(dt.timestamp()))
+
 def fmt_relative_reset_from_dt(target_dt):
     if not target_dt:
         return ""

@@ -25,7 +25,8 @@ from core.config import (
     PROBE_USER_AGENT
 )
 from core import mgmt
-from core.utils import fmt_relative_reset_from_ts, fmt_relative_reset_from_iso
+from core.cooldown import empty_cooldown_info, summarize_auth_cooldowns
+from core.utils import fmt_relative_reset_from_ts, fmt_relative_reset_from_iso, iso_timestamp
 
 PLAN_CACHE_SEC = 6 * 3600
 
@@ -41,14 +42,19 @@ def plan_label(tier):
     if "team" in t:
         return "Team"
     return "Max"
-from providers.claude_usage_extras import UsageExtrasCache
+from providers.claude_usage_extras import CACHE_FILE, UsageExtrasCache
+from providers.reset_credits import (
+    CLAUDE_BETA_HEADER,
+    consume_claude_reset_credit,
+    read_claude_reset_credits,
+)
 
 _PROBE_BACKOFF = {}
 PROBE_BACKOFF_SEC = 300
 
 class ClaudePoolProvider:
     def __init__(self, extras_cache=None):
-        self._extras = extras_cache or UsageExtrasCache()
+        self._extras = extras_cache or UsageExtrasCache(cache_file=CACHE_FILE)
         self._cache = []
         self._last_probe_time = 0
         self._account_probe_timestamps = {}
@@ -104,6 +110,7 @@ class ClaudePoolProvider:
         """Fetch RateLimit signals captured passively by CLIProxy from real inferences."""
         try:
             data = mgmt.request("credentials", timeout=2.5)
+            self._last_creds_payload = data if isinstance(data, dict) else None
             
             res = {}
             for f in data.get("files", []):
@@ -120,10 +127,12 @@ class ClaudePoolProvider:
 
                         obs = quota.get("observed_at", "")
                         age_sec = 0
+                        observed_at = 0
                         if obs:
                             try:
                                 obs_dt = datetime.datetime.fromisoformat(obs)
-                                age_sec = int((datetime.datetime.now(datetime.timezone.utc) - obs_dt).total_seconds())
+                                observed_at = int(obs_dt.timestamp())
+                                age_sec = int(time.time()) - observed_at
                             except Exception:
                                 pass
 
@@ -139,6 +148,7 @@ class ClaudePoolProvider:
                             "reset_weekly_ts": int(float(ts_wk)) if ts_wk else 0,
                             "observed_at": obs,
                             "age_sec": age_sec,
+                            "quota_observed_at": observed_at,
                             "priority": f.get("priority", 0)
                         }
             return res
@@ -209,6 +219,7 @@ class ClaudePoolProvider:
             ts_wk = h.get("anthropic-ratelimit-unified-7d-reset")
             p = {
                 "no5h": u_5h is None,
+                "quota_observed_at": int(now),
                 "used_5h": int(round(float(u_5h) * 100)) if u_5h is not None else 0,
                 "reset_5h": fmt_relative_reset_from_ts(ts_5h),
                 "reset_5h_ts": int(float(ts_5h)) if ts_5h else 0,
@@ -224,19 +235,28 @@ class ClaudePoolProvider:
     def _setup_token_status(self, email, token_file, nickname, meta, passive):
         reader = self._oauth_reader_file(meta.get("email"), token_file)
         r = self._setup_token_primary(email, token_file, nickname, reader, passive)
-        r.update(self._extras.get(reader))
+        extras = self._extras.get(reader)
+        if "reset_credits" in r:
+            extras = {k: v for k, v in extras.items() if not k.startswith("reset_credits")}
+        if r.get("reset_credits_error") in ("HTTP 401", "HTTP 403"):
+            extras = {k: v for k, v in extras.items() if not k.startswith("reset_credits")}
+        elif r.get("reset_credits_error") and "reset_credits" in extras:
+            extras["reset_credits_status"] = "stale"
+        r.update(extras)
         return r
 
     def _setup_token_primary(self, email, token_file, nickname, reader, passive):
         passive_fresh = bool(passive) and passive.get("age_sec", PASSIVE_FRESHNESS_SEC) < PASSIVE_FRESHNESS_SEC
         if passive_fresh:
             return dict(self._setup_token_result(email, nickname, passive), source="passive")
+        reader_error = None
         if reader:
             r = self.probe_single_account((email, reader, nickname))
             if not r.get("is_probe_error"):
                 return dict(r, source="oauth")
+            reader_error = r.get("quota_error", "Không đọc được")
         header = self._header_probe(token_file)
-        return dict(self._setup_token_result(email, nickname, header or passive), source="header-probe" if header else "passive-stale")
+        return dict(self._setup_token_result(email, nickname, header or passive), source="header-probe" if header else "passive-stale", quota_stale=not bool(header), reset_credits_error=reader_error)
 
     def _setup_token_result(self, email, nickname, p):
         now = time.time()
@@ -246,6 +266,7 @@ class ClaudePoolProvider:
         u_wk = p["used_weekly"] if live_wk else 0
         is_avail = u_5h < 100 and u_wk < 100
         return {
+            "quota_observed_at": p.get("quota_observed_at", 0) if p else 0,
             "_no5h": bool(p) and bool(p.get("no5h")),
             "email": email,
             "name": nickname or email,
@@ -276,7 +297,7 @@ class ClaudePoolProvider:
                 return prev
 
         if prev and now < _PROBE_BACKOFF.get(email, 0):
-            return prev
+            return dict(prev, quota_stale=True)
 
         auth_path = os.path.join(AUTH_DIR, token_file)
         if not os.path.exists(auth_path):
@@ -300,15 +321,36 @@ class ClaudePoolProvider:
                 raise ValueError("No access token")
 
             req = urllib.request.Request(
-                "https://api.anthropic.com/api/oauth/usage",
+                "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&at_wall=1",
                 headers={
                     "Authorization": f"Bearer {token}",
                     "User-Agent": PROBE_USER_AGENT,
-                    "Accept": "application/json"
+                    "Accept": "application/json",
+                    "anthropic-beta": CLAUDE_BETA_HEADER,
                 }
             )
-            with urllib.request.urlopen(req, timeout=4) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            try:
+                with urllib.request.urlopen(req, timeout=4) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                body_text = ""
+                try:
+                    body_text = e.read().decode("utf-8", "ignore")
+                except Exception:
+                    pass
+                if e.code in (400, 403) and "user:profile" not in body_text:
+                    fallback_req = urllib.request.Request(
+                        "https://api.anthropic.com/api/oauth/usage",
+                        headers={
+                            "Authorization": f"Bearer {token}",
+                            "User-Agent": PROBE_USER_AGENT,
+                            "Accept": "application/json"
+                        }
+                    )
+                    with urllib.request.urlopen(fallback_req, timeout=4) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                else:
+                    raise
 
             fh = data.get("five_hour") or {}
             sd = data.get("seven_day") or {}
@@ -326,8 +368,11 @@ class ClaudePoolProvider:
 
             is_avail = (rem_5h > 0 and rem_wk > 0)
             self._account_probe_timestamps[email] = now
+            self._extras.ingest(token_file, data)
+            reset_credits = read_claude_reset_credits(data)
 
-            return {
+            res = {
+                "quota_observed_at": int(now) if fh.get("utilization") is not None or sd.get("utilization") is not None else 0,
                 "_no5h": data.get("five_hour") is None,
                 "email": email,
                 "name": nickname or email,
@@ -338,18 +383,26 @@ class ClaudePoolProvider:
                 "remaining_5h": rem_5h,
                 "used_5h": u_5h,
                 "reset_5h": r_5h,
-                "reset_5h_ts": 0,
+                "reset_5h_ts": iso_timestamp(fh.get("resets_at")) if fh.get("utilization") is not None else 0,
                 "remaining_weekly": rem_wk,
                 "used_weekly": u_wk,
                 "reset_weekly": r_wk,
-                "reset_weekly_ts": 0,
+                "reset_weekly_ts": iso_timestamp(sd.get("resets_at")) if sd.get("utilization") is not None else 0,
                 "plan": self.get_plan_tier(email)
             }
+            if reset_credits:
+                res.update(reset_credits=reset_credits, reset_credits_checked_at=int(now), reset_credits_status="known")
+            return res
         except Exception as e:
-            is_429 = "429" in str(e)
+            http_code = e.code if isinstance(e, urllib.error.HTTPError) else None
+            is_429 = http_code == 429
+            auth_error = http_code in (401, 403)
             if is_429:
                 _PROBE_BACKOFF[email] = now + PROBE_BACKOFF_SEC
             return {
+                "quota_observed_at": prev.get("quota_observed_at", 0) if prev and not auth_error else 0,
+                "quota_stale": bool(prev) and not auth_error,
+                "quota_error": f"HTTP {http_code}" if http_code else "Lỗi kết nối",
                 "has_5h_limit": prev.get("has_5h_limit", True) if prev else True,
                 "email": email,
                 "name": nickname or email,
@@ -408,6 +461,7 @@ class ClaudePoolProvider:
             return self._cache
 
         # Step 1: Passive Sniffing
+        self._last_creds_payload = None
         passive = self.fetch_passive_quota()
         results = []
         probe_needed = []
@@ -425,6 +479,8 @@ class ClaudePoolProvider:
                 if p["age_sec"] < PASSIVE_FRESHNESS_SEC or p["remaining_weekly"] == 0:
                     is_avail = (p["remaining_5h"] > 0 and p["remaining_weekly"] > 0)
                     results.append({
+                        "quota_observed_at": p.get("quota_observed_at", 0),
+                        "quota_stale": p["age_sec"] >= PASSIVE_FRESHNESS_SEC,
                         "_no5h": bool(p.get("no5h")),
                         "email": em,
                         "name": nick or em,
@@ -458,8 +514,21 @@ class ClaudePoolProvider:
             print(f"get_pool_status: disabled flags unavailable: {e}", file=sys.stderr)
             disabled_map = {}
         token_files = {t[0]: t[1] for t in tasks}
+        cooldown_map = summarize_auth_cooldowns(AUTH_DIR, getattr(self, "_last_creds_payload", None))
         for r in results:
-            r["is_disabled"] = disabled_map.get(token_files.get(r["email"], ""), False)
+            tf = token_files.get(r["email"], "")
+            if tf and "reset_credits" not in r and r.get("quota_error") not in ("HTTP 401", "HTTP 403"):
+                ex = self._extras.get(tf)
+                for key in ("reset_credits", "reset_credits_checked_at", "reset_credits_status"):
+                    if key in ex:
+                        r[key] = ex[key]
+            if r.get("quota_stale") and "reset_credits" in r:
+                r["reset_credits_status"] = "stale"
+            r["is_disabled"] = disabled_map.get(tf, False)
+            cd = cooldown_map.get(tf, empty_cooldown_info())
+            r.update(cd)
+            if cd["has_credential_wide_cooldown"]:
+                r["is_available"] = False
 
         # Preserve intended drain order
         order_keys = [t[0] for t in tasks]
@@ -568,6 +637,7 @@ class ClaudePoolProvider:
 
     def _auth_disabled_map(self):
         data = mgmt.request("credentials", timeout=2.5)
+        self._last_creds_payload = data if isinstance(data, dict) else None
         return {f.get("name", ""): bool(f.get("disabled")) for f in data.get("files", [])}
 
     def _token_file_disabled(self, token_file):
@@ -660,3 +730,48 @@ class ClaudePoolProvider:
 
         self._last_probe_time = 0
         return True
+
+    def _resolve_oauth_token_file(self, email):
+        token_file = f"claude-{email}.json"
+        if os.path.exists(ACCOUNTS_FILE):
+            try:
+                with open(ACCOUNTS_FILE, "r", encoding="utf-8") as f:
+                    acc = json.load(f)
+                info = acc.get("providers", {}).get("claude", {}).get("accounts", {}).get(email, {})
+                token_file = info.get("tokenFile", token_file)
+            except Exception:
+                pass
+        meta = self._setup_token_meta(token_file)
+        if meta is not None:
+            reader = self._oauth_reader_file(meta.get("email") or email, token_file)
+            if reader:
+                return reader
+            return None
+        path = os.path.join(AUTH_DIR, token_file)
+        return token_file if os.path.exists(path) else None
+
+    def consume_reset_credit(self, email, program="cedar_ember", grant_id=None, request_id=None):
+        oauth_file = self._resolve_oauth_token_file(email)
+        if not oauth_file:
+            return 422, {
+                "ok": False,
+                "error": f"Tài khoản '{email}' chưa có file OAuth reader (scope user:profile) để kích hoạt reset",
+            }
+        path = os.path.join(AUTH_DIR, oauth_file)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                d = json.load(f)
+        except (OSError, ValueError) as e:
+            return 500, {"ok": False, "error": f"Không đọc được file OAuth Claude: {e}"}
+        token = d.get("access_token")
+        status, res = consume_claude_reset_credit(
+            token,
+            program=program,
+            grant_id=grant_id,
+            request_id=request_id,
+        )
+        if res.get("ok"):
+            self._last_probe_time = 0
+            self._account_probe_timestamps.pop(email, None)
+            self._extras.invalidate(oauth_file)
+        return status, res
