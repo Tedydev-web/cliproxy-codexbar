@@ -43,6 +43,7 @@ def plan_label(tier):
         return "Team"
     return "Max"
 from providers.claude_usage_extras import CACHE_FILE, UsageExtrasCache, UsageRateLimited
+from providers.claude_setup_health import SetupTokenHealth
 from providers.reset_credits import (
     CLAUDE_BETA_HEADER,
     consume_claude_reset_credit,
@@ -52,6 +53,7 @@ from providers.reset_credits import (
 class ClaudePoolProvider:
     def __init__(self, extras_cache=None):
         self._extras = extras_cache or UsageExtrasCache(cache_file=CACHE_FILE)
+        self._setup_health = SetupTokenHealth()
         self._cache = []
         self._last_probe_time = 0
         self._account_probe_timestamps = {}
@@ -243,6 +245,7 @@ class ClaudePoolProvider:
         r.update(extras)
         if retry_at:
             r.update(reset_credits_status="stale", reset_credits_retry_at=retry_at)
+        r["oauth_reader_status"] = self._extras.reader_status(reader)
         return r
 
     def _setup_token_primary(self, email, token_file, nickname, reader, passive):
@@ -399,6 +402,8 @@ class ClaudePoolProvider:
             auth_error = http_code in (401, 403)
             if is_429 and not deferred:
                 self._extras.record_rate_limit(token_file, e.headers.get("Retry-After") if e.headers else None)
+            elif auth_error:
+                self._extras.record_auth_rejection(token_file)
             return {
                 "quota_observed_at": prev.get("quota_observed_at", 0) if prev and not auth_error else 0,
                 "quota_stale": bool(prev) and not auth_error,
@@ -466,12 +471,14 @@ class ClaudePoolProvider:
         results = []
         probe_needed = []
         setup_expiry = {}
+        setup_meta = {}
 
         for task in tasks:
             em, tf, nick = task
             meta = self._setup_token_meta(tf)
             if meta is not None:
                 setup_expiry[em] = meta.get("expired") or ""
+                setup_meta[tf] = meta
                 results.append(self._setup_token_status(em, tf, nick, meta, passive.get(tf)))
                 continue
             if tf in passive:
@@ -515,6 +522,8 @@ class ClaudePoolProvider:
             disabled_map = {}
         token_files = {t[0]: t[1] for t in tasks}
         cooldown_map = summarize_auth_cooldowns(AUTH_DIR, getattr(self, "_last_creds_payload", None))
+        if setup_meta:
+            self._setup_health.refresh({tf: iso_timestamp(meta.get("last_refresh")) for tf, meta in setup_meta.items()})
         for r in results:
             tf = token_files.get(r["email"], "")
             if tf and r.get("quota_error") not in ("HTTP 401", "HTTP 403"):
@@ -532,6 +541,16 @@ class ClaudePoolProvider:
             r.update(cd)
             if cd["has_credential_wide_cooldown"]:
                 r["is_available"] = False
+            if tf in setup_meta:
+                setup_observed = (passive.get(tf) or {}).get("quota_observed_at", 0)
+                if r.get("source") == "header-probe":
+                    setup_observed = max(setup_observed, r.get("quota_observed_at", 0))
+                r["setup_token_status"] = self._setup_health.status(tf, setup_meta[tf], setup_observed)
+                if r["setup_token_status"] in ("revoked", "expired"):
+                    r["is_available"] = False
+                    r["status_text"] = "Setup-token bị thu hồi" if r["setup_token_status"] == "revoked" else "Setup-token hết hạn"
+            else:
+                r["oauth_reader_status"] = self._extras.reader_status(tf)
 
         # Preserve intended drain order
         order_keys = [t[0] for t in tasks]

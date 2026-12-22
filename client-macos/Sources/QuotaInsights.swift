@@ -43,6 +43,9 @@ struct AccountQuotaReading {
     let stale: Bool
     let error: String?
     let resetCreditText: String?
+    let setupTokenText: String?
+    let oauthReaderText: String?
+    let setupTokenRejected: Bool
     let windows: [QuotaWindowReading]
 
     init(_ row: [String: Any], provider: AIProvider) {
@@ -58,6 +61,24 @@ struct AccountQuotaReading {
             error = "Không đọc được hạn mức"
         } else {
             error = nil
+        }
+
+        let setupStatus = row["setup_token_status"] as? String
+        setupTokenRejected = setupStatus == "revoked" || setupStatus == "expired"
+        switch setupStatus {
+        case "revoked": setupTokenText = "Setup-token bị thu hồi"
+        case "expired": setupTokenText = "Setup-token hết hạn"
+        case "working": setupTokenText = "Setup-token: đã ghi nhận hoạt động"
+        case "unknown": setupTokenText = "Setup-token: chưa xác nhận"
+        default: setupTokenText = nil
+        }
+        switch row["oauth_reader_status"] as? String {
+        case "working": oauthReaderText = "OAuth: đọc quota được"
+        case "rejected": oauthReaderText = "OAuth: Anthropic từ chối đọc quota"
+        case "rate_limited": oauthReaderText = "OAuth: đang bị giới hạn lượt đọc"
+        case "missing": oauthReaderText = "OAuth: chưa có tài khoản đọc quota"
+        case "unknown": oauthReaderText = "OAuth: chưa xác nhận đọc quota"
+        default: oauthReaderText = nil
         }
 
         let credits = row["reset_credits"] as? [String: Any]
@@ -520,11 +541,29 @@ struct UnifiedQuotaMenu: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                if let reading {
+                    AccountCredentialStatus(reading: reading)
+                }
                 ProviderIncidentRow(health: state.providerHealth, provider: provider)
                 Divider()
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 4)
+    }
+}
+
+struct AccountCredentialStatus: View {
+    let reading: AccountQuotaReading
+
+    var body: some View {
+        if let setup = reading.setupTokenText {
+            Text(setup)
+                .font(.caption.weight(reading.setupTokenRejected ? .semibold : .regular))
+                .foregroundStyle(reading.setupTokenRejected ? Color.primary : Color.secondary)
+        }
+        if let oauth = reading.oauthReaderText {
+            Text(oauth).font(.caption).foregroundStyle(.secondary)
+        }
     }
 }

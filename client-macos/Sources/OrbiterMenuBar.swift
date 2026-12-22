@@ -676,6 +676,7 @@ struct CompactAccountRowView: View {
     var badge: String? = nil
     var helpText: String? = nil
     var readingCaption: String? = nil
+    var credentialReading: AccountQuotaReading? = nil
     var allowsIdentityCopy = true
     var accentTint: Color = Color(red: 218/255, green: 119/255, blue: 86/255)
 
@@ -872,6 +873,9 @@ struct CompactAccountRowView: View {
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if let credentialReading {
+                            AccountCredentialStatus(reading: credentialReading)
                         }
                     }
                     .contentShape(Rectangle())
@@ -1323,7 +1327,7 @@ struct ClaudeFullCardView: View {
                         } : nil,
                         extraMenuTitle: row.isConsole ? "Cập nhật Console API key…" : nil,
                         onExtraMenu: row.isConsole ? { AppDelegate.shared?.openAccountAuth(provider: .claude, initialTab: .consoleKey, consoleKeyId: row.id) } : nil,
-                        unavailableLabel: row.unavailableLabel,
+                        unavailableLabel: self.state.reading(.claude, row.id)?.setupTokenRejected == true ? "Lỗi setup-token" : row.unavailableLabel,
                         cooldownLabel: row.cooldownLabel,
                         resetCredits: row.resetCredits,
                         isBestBackup: row.isBestBackup,
@@ -1332,6 +1336,7 @@ struct ClaudeFullCardView: View {
                         badge: row.badge.map { self.state.maskEmails($0, provider: .claude) },
                         helpText: self.state.maskEmails(row.helpText ?? row.id, provider: .claude),
                         readingCaption: row.isConsole ? nil : self.state.quotaAccountCaption(.claude, account: row.id),
+                        credentialReading: row.isConsole ? nil : self.state.reading(.claude, row.id),
                         allowsIdentityCopy: !self.state.hideAccountEmails
                     )
                 }

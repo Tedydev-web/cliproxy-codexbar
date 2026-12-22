@@ -27,6 +27,10 @@ class UsageRateLimited(Exception):
         self.retry_after = retry_after
 
 
+class UsageAuthRejected(Exception):
+    pass
+
+
 def retry_deadline(value, now, fallback):
     try:
         return now + max(1, int(value))
@@ -147,6 +151,8 @@ def fetch_usage(token_file):
         print(f"oauth usage extras failed for {token_file}: {e}{suffix}", file=sys.stderr)
         if e.code == 429:
             raise UsageRateLimited(retry_after) from e
+        if e.code in (401, 403):
+            raise UsageAuthRejected() from e
         return None
     except (OSError, ValueError, urllib.error.URLError) as e:
         print(f"oauth usage extras failed for {token_file}: {e}", file=sys.stderr)
@@ -192,6 +198,7 @@ class UsageExtrasCache:
         self._data = {}
         self._retry_at = {}
         self._failed_fetches = set()
+        self._auth_rejected = set()
         self._lock = threading.Lock()
         self._started = False
         if self._cache_file:
@@ -259,6 +266,7 @@ class UsageExtrasCache:
                 if name not in files:
                     del self._data[name]
             self._failed_fetches.intersection_update(files)
+            self._auth_rejected.intersection_update(files)
             now = time.time()
             self._retry_at = {name: ts for name, ts in self._retry_at.items() if ts > now}
         self._save_disk_cache()
@@ -270,6 +278,7 @@ class UsageExtrasCache:
         with self._lock:
             self._data[token_file] = {"at": time.time(), "extras": extras}
             self._failed_fetches.discard(token_file)
+            self._auth_rejected.discard(token_file)
         self._sampler(token_file, data)
         self._save_disk_cache()
 
@@ -285,6 +294,24 @@ class UsageExtrasCache:
             deadline = self._retry_at.get(token_file, 0)
         return deadline if deadline > time.time() else 0
 
+    def record_auth_rejection(self, token_file):
+        with self._lock:
+            self._auth_rejected.add(token_file)
+            self._failed_fetches.add(token_file)
+
+    def reader_status(self, token_file):
+        if not token_file:
+            return "missing"
+        if self.retry_at(token_file):
+            return "rate_limited"
+        with self._lock:
+            if token_file in self._auth_rejected:
+                return "rejected"
+            entry = self._data.get(token_file)
+            if token_file in self._failed_fetches or not entry or time.time() - entry["at"] >= 3 * self._interval:
+                return "unknown"
+            return "working"
+
     def refresh(self, token_file):
         if self.retry_at(token_file):
             return
@@ -292,6 +319,9 @@ class UsageExtrasCache:
             data = self._fetcher(token_file)
         except UsageRateLimited as error:
             self.record_rate_limit(token_file, error.retry_after)
+            return
+        except UsageAuthRejected:
+            self.record_auth_rejection(token_file)
             return
         if not isinstance(data, dict):
             with self._lock:
@@ -326,6 +356,8 @@ class UsageExtrasCache:
             if token_file:
                 self._data.pop(token_file, None)
                 self._failed_fetches.discard(token_file)
+                self._auth_rejected.discard(token_file)
             else:
                 self._data.clear()
                 self._failed_fetches.clear()
+                self._auth_rejected.clear()
