@@ -439,12 +439,18 @@ def _finalize(job):
         accounts_doc = _read_json(ACCOUNTS_FILE)
         prov_doc = accounts_doc.setdefault("providers", {}).setdefault(cfg["accounts_key"], {})
         accounts = prov_doc.setdefault("accounts", {})
-        info = accounts.get(email)
+        account_key = next((key for key in accounts if key.casefold() == email.casefold()), email)
+        info = accounts.get(account_key)
         target = name
+        reader_only = False
         if info:
             token_file = info.get("tokenFile")
-            primary = _read_json(os.path.join(AUTH_DIR, token_file)) if token_file else {}
-            if prov == "claude" and token_file and not primary.get("refresh_token"):
+            primary = (_read_json(os.path.join(AUTH_DIR, token_file))
+                       or _read_json(os.path.join(AUTH_PAUSED_DIR, token_file))) if token_file else {}
+            reader_only = prov == "claude" and bool(token_file) and (
+                "setup-token" in token_file or bool(primary) and not primary.get("refresh_token")
+            )
+            if reader_only:
                 siblings = [
                     n for n in sorted(_provider_files(cfg["prefix"]))
                     if n != name and n != token_file
@@ -456,8 +462,9 @@ def _finalize(job):
                 target = token_file or name
             if target != name:
                 os.replace(os.path.join(AUTH_DIR, name), os.path.join(AUTH_DIR, target))
-            info["status"] = "active"
-            info["authorizedAt"] = datetime.now(timezone.utc).isoformat()
+            if not reader_only:
+                info["status"] = "active"
+                info["authorizedAt"] = datetime.now(timezone.utc).isoformat()
             info.setdefault("tokenFile", target)
         else:
             stamp = datetime.now(timezone.utc).isoformat()
@@ -480,10 +487,10 @@ def _finalize(job):
                     cred.pop("project_id", None)
                 _write_json_atomic(target_path, cred, mode=0o600)
         ordered = prov_doc.setdefault("drainOrder", {}).setdefault("orderedIds", [])
-        if email not in ordered:
-            ordered.append(email)
+        if account_key not in ordered:
+            ordered.append(account_key)
         _write_accounts(accounts_doc)
-        for paused in {name, target, (info or {}).get("tokenFile")}:
+        for paused in {name, target, None if reader_only else (info or {}).get("tokenFile")}:
             if paused:
                 try:
                     os.remove(os.path.join(AUTH_PAUSED_DIR, paused))

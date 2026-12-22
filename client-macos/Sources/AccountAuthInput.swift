@@ -98,7 +98,7 @@ enum HomelabBrowser {
     static func command(url: URL, callbackPort: UInt16?) -> [String] {
         var args = ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=7", "-o", "ExitOnForwardFailure=yes"]
         if let port = callbackPort {
-            args += ["-R", "127.0.0.1:\(port):127.0.0.1:\(port)"]
+            args += ["-R", "[::1]:\(port):127.0.0.1:\(port)"]
         }
         let script = """
         set -eu

@@ -139,6 +139,27 @@ class ReauthExtendedTest(unittest.TestCase):
         self.assertTrue(reauth.cancel(STATE)["cancelled"])
         self.assertFalse(reauth.cancel(STATE)["cancelled"])
 
+    def test_oauth_reader_reauth_keeps_paused_setup_token_and_priority(self):
+        email = "reader@example.com"
+        primary = "claude-reader-setup-token.json"
+        paused = os.path.join(self.paused, primary)
+        write_json(paused, {"email": email, "access_token": "setup-token-fixture"})
+        account = {"email": email, "tokenFile": primary, "status": "paused"}
+        write_json(self.accounts, {"providers": {"claude": {
+            "accounts": {email: account}, "drainOrder": {"orderedIds": [email]},
+        }}})
+        before = reauth._provider_files("claude-")
+        name = "claude-reader-oauth-quota.json"
+        write_json(os.path.join(self.auth, name), {"email": email, "refresh_token": "fixture"})
+        with mock.patch.object(reauth, "_clear_credential_cooldown", return_value=True) as reset:
+            result = reauth._finalize({"provider": "claude", "email": email, "before": before})
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["tokenFile"], name)
+        self.assertTrue(os.path.exists(paused))
+        with open(self.accounts, encoding="utf-8") as file:
+            self.assertEqual(json.load(file)["providers"]["claude"]["accounts"][email], account)
+        reset.assert_called_once_with(name, email=email, provider="claude")
+
     def test_setup_token_updates_existing_and_creates_backup(self):
         path = os.path.join(self.auth, "claude-team-setup-token.json")
         write_json(path, {"type": "claude", "email": "team@example.com", "access_token": "old", "priority": 9, "proxy_url": "socks5://127.0.0.1:1080"})
