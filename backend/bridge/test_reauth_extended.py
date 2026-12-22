@@ -92,24 +92,46 @@ class ReauthExtendedTest(unittest.TestCase):
         self.assertEqual(started["provider"], "antigravity")
         self.assertEqual(started["redirectPort"], 51121)
 
-        write_json(os.path.join(self.auth, "antigravity-new@gmail.com.json"), {
-            "type": "antigravity", "email": "new@gmail.com", "access_token": "ya29.x", "refresh_token": "1//r",
-        })
         seen = []
 
         def fake_v0(path, method="GET", body=None, timeout=10):
             seen.append((path, method, body))
+            if path == "/oauth-callback":
+                write_json(os.path.join(self.auth, "antigravity-new@example.com.json"), {
+                    "type": "antigravity", "email": "new@example.com", "access_token": "fixture", "refresh_token": "fixture",
+                })
             return {"status": "ok"}
 
         with mock.patch.object(mgmt, "call_v0", side_effect=fake_v0):
             res = reauth.complete(STATE, "4/0AanRRrt_rawCode", project_id="my-gcp-proj")
 
         self.assertTrue(res["ok"])
-        self.assertEqual(res["email"], "new@gmail.com")
+        self.assertEqual(res["email"], "new@example.com")
         self.assertEqual(seen[0][2]["provider"], "antigravity")
         self.assertIn("code=4%2F0AanRRrt_rawCode", seen[0][2]["redirect_url"])
-        with open(os.path.join(self.auth, "antigravity-new@gmail.com.json"), encoding="utf-8") as f:
+        with open(os.path.join(self.auth, "antigravity-new@example.com.json"), encoding="utf-8") as f:
             self.assertEqual(json.load(f)["project_id"], "my-gcp-proj")
+
+    def test_wrong_browser_account_is_not_registered_and_original_is_restored(self):
+        path = os.path.join(self.auth, "claude-other@example.com.json")
+        original = {"email": "other@example.com", "access_token": "previous", "refresh_token": "fixture"}
+        write_json(path, original)
+        with mock.patch.object(mgmt, "call_v8", return_value={"state": STATE, "url": "https://claude.ai/oauth/authorize"}):
+            reauth.start(email="wanted@example.com")
+
+        def fake_v0(path_arg, method="GET", body=None, timeout=10):
+            if path_arg == "/oauth-callback":
+                write_json(path, {**original, "access_token": "wrong-account"})
+            return {"status": "ok"}
+
+        with mock.patch.object(mgmt, "call_v0", side_effect=fake_v0) as mgmt_call:
+            result = reauth.complete(STATE, "fixtureOAuthCode123")
+            self.assertEqual(reauth.complete(STATE, "fixtureOAuthCode123"), result)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["emailMismatch"])
+        self.assertEqual(sum(c.args[0] == "/oauth-callback" for c in mgmt_call.call_args_list), 1)
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), original)
 
     def test_cancel_removes_pending_session(self):
         with mock.patch.object(mgmt, "call_v8", return_value={"state": STATE, "url": "https://accounts.google.com/o/oauth2/v2/auth?x=1"}):

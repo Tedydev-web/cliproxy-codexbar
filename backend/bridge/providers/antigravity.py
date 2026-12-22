@@ -357,18 +357,24 @@ class AntigravityProvider:
         self.invalidate_cache()
         return 200, {"ok": True, "email": acc["email"], "enabled": enabled}
 
-    def set_project_id(self, email, project_id):
+    def set_project_id(self, email, project_id, personal=False):
         acc = self._find_account(email)
         if not acc or acc["is_paused"]:
             return 404, {"ok": False, "error": f"Không tìm thấy tài khoản Antigravity hoạt động '{email}'"}
-        clean = str(project_id or "").strip()
-        if not clean or any(c.isspace() for c in clean) or len(clean) > 128:
+        clean = str(project_id or "").strip().removeprefix("projects/")
+        if not personal and (not clean or any(c.isspace() for c in clean) or len(clean) > 128):
             return 400, {"ok": False, "error": "GCP Project ID không hợp lệ"}
         path = os.path.join(AUTH_DIR, acc["file"])
         try:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            data["project_id"] = clean
+            if personal:
+                data.pop("project_id", None)
+                hints = data.get("antigravity_capability_hints")
+                if isinstance(hints, dict):
+                    hints.pop("project_id", None)
+            else:
+                data["project_id"] = clean
             tmp = f"{path}.tmp.{os.getpid()}"
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -377,7 +383,7 @@ class AntigravityProvider:
         except (OSError, ValueError) as e:
             return 500, {"ok": False, "error": f"Không ghi được project_id: {e}"}
         self.invalidate_cache()
-        return 200, {"ok": True, "email": acc["email"], "project_id": clean}
+        return 200, {"ok": True, "email": acc["email"], "project_id": "" if personal else clean}
 
     def ensure_fresh_token(self, auth_file, auth_data):
         """Check if Google OAuth token is near expiration (<15m) and auto-refresh via CLIProxy."""

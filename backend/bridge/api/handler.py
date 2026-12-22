@@ -395,6 +395,9 @@ class BridgeApiHandler(BaseHTTPRequestHandler):
         elif self.path.startswith("/v1/reauth-complete"):
             self.reauth_respond(reauth.complete, req_data.get("state"), req_data.get("redirect_url"), req_data.get("project_id"))
 
+        elif self.path.startswith("/v1/reauth-status"):
+            self.reauth_respond(reauth.status, req_data.get("state"))
+
         elif self.path.startswith("/v1/reauth-cancel"):
             self.reauth_respond(reauth.cancel, req_data.get("state"))
 
@@ -446,7 +449,7 @@ class BridgeApiHandler(BaseHTTPRequestHandler):
             if not self.agy_provider:
                 self.send_json(503, {"error": "Antigravity provider unavailable"})
                 return
-            status, result = self.agy_provider.set_project_id(req_data.get("email"), req_data.get("project_id"))
+            status, result = self.agy_provider.set_project_id(req_data.get("email"), req_data.get("project_id"), personal=req_data.get("personal") is True)
             self.send_json(status, result)
 
         elif self.path.startswith("/v1/codex-set-priority"):

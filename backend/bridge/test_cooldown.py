@@ -113,12 +113,12 @@ class CooldownIntegrationTest(unittest.TestCase):
                 mock.patch.object(mgmt, "call_v8", return_value={"state": state, "url": "https://accounts.google.com/o/oauth2/v2/auth?x=1"}):
             reauth.start("dat@example.com", provider="antigravity")
 
-        with open(os.path.join(self.auth_dir, "antigravity-dat@example.com.json"), "w", encoding="utf-8") as f:
-            json.dump({"email": "dat@example.com", "access_token": "ya29", "refresh_token": "1//new"}, f)
-
         calls = []
 
         def fake_v0(path, method="GET", body=None, timeout=10):
+            if path == "/oauth-callback":
+                with open(os.path.join(self.auth_dir, "antigravity-dat@example.com.json"), "w", encoding="utf-8") as f:
+                    json.dump({"email": "dat@example.com", "access_token": "ya29", "refresh_token": "1//new"}, f)
             return {"status": "ok"}
 
         def fake_reset(**kwargs):

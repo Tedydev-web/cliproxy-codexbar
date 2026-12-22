@@ -19,6 +19,7 @@ STATE_TTL_SEC = 600
 COMPLETE_WAIT_SEC = 12
 MAX_CALLBACK_LEN = 16384
 RAW_CODE_RE = re.compile(r"^[A-Za-z0-9._/~:%+-]{8,2048}$")
+PROJECT_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,126}[a-z0-9]|[a-z0-9]")
 
 PROVIDER_CONFIG = {
     "claude": {
@@ -204,6 +205,13 @@ def _build_canonical_callback(redirect_uri, code, state, scope=""):
     return f"{redirect_uri}?{urllib.parse.urlencode(params)}"
 
 
+def normalize_project_id(value):
+    project = str(value or "").strip().removeprefix("projects/")
+    if project and not PROJECT_ID_RE.fullmatch(project):
+        raise ValueError("GCP Project ID không hợp lệ")
+    return project
+
+
 def normalize_callback_input(raw_input, expected_state, expected_redirect_uri, provider="claude"):
     """Accept full callback URL, Anthropic code#state, query fragment, or raw authorization code."""
     prov = normalize_provider(provider)
@@ -282,6 +290,9 @@ def callback_state(redirect_url, provider="claude"):
 
 def cancel(state):
     with _lock:
+        job = _pending.get(state)
+        if job and job.get("submitted") and not job.get("result"):
+            return {"ok": False, "pending": True}
         removed = _pending.pop(state, None)
     return {"ok": True, "cancelled": removed is not None}
 
@@ -300,14 +311,43 @@ def complete(state, redirect_url, project_id=None):
         expected_redirect_uri=job.get("redirect_uri") or cfg["default_redirect_uri"],
         provider=prov,
     )
-    if project_id:
-        job["project_id"] = str(project_id).strip()
-    _mgmt_call("/oauth-callback", "POST", {"provider": cfg["callback_provider"], "redirect_url": canonical_url})
+    if project_id is not None and prov == "antigravity":
+        try:
+            project_id = normalize_project_id(project_id)
+        except ValueError as error:
+            raise ReauthError(400, str(error)) from error
+    with _lock:
+        if _pending.get(state) is not job:
+            raise ReauthError(404, "Phiên đăng nhập không tồn tại hoặc đã hết hạn")
+        submitted = job.get("submitted", False)
+        if not submitted:
+            if any(other is not job and other.get("provider") == prov and other.get("submitted") and not other.get("result") for other in _pending.values()):
+                raise ReauthError(409, "Một phiên đăng nhập khác đang hoàn tất. Thử lại sau khi phiên đó kết thúc.")
+            job["before"] = _provider_files(cfg["prefix"])
+            if job.get("email"):
+                job["original_auth"] = {
+                    name: _read_json(os.path.join(AUTH_DIR, name)) for name in job["before"]
+                }
+            if project_id is not None:
+                job["project_id"] = project_id
+            job["submitted"] = True
+            job["sending"] = True
+    if not submitted:
+        try:
+            _mgmt_call("/oauth-callback", "POST", {"provider": cfg["callback_provider"], "redirect_url": canonical_url})
+        except ReauthError:
+            with _lock:
+                job["submitted"] = False
+            raise
+        finally:
+            with _lock:
+                job["sending"] = False
     return status(state, wait=COMPLETE_WAIT_SEC)
 
 
 def status(state, wait=0):
     with _lock:
+        _prune(time.time())
         job = _pending.get(state)
     if not job:
         raise ReauthError(404, "Phiên đăng nhập không tồn tại hoặc đã hết hạn")
@@ -316,6 +356,8 @@ def status(state, wait=0):
         with _lock:
             if job["result"]:
                 return job["result"]
+            if job.get("sending"):
+                return {"ok": False, "pending": True}
         res = _mgmt_call("/get-auth-status?state=" + urllib.parse.quote(state), timeout=10)
         state_name = res.get("status")
         if state_name == "ok":
@@ -384,6 +426,16 @@ def _finalize(job):
         email = data.get("email") or _email_from_filename(name, cfg["prefix"])
         if not email:
             raise ReauthError(500, "File token mới không có email")
+        expected = job.get("email")
+        if expected and expected.casefold() != email.casefold():
+            path = os.path.join(AUTH_DIR, name)
+            original = job.get("original_auth", {}).get(name)
+            if name not in job["before"]:
+                os.unlink(path)
+            elif original:
+                _write_json_atomic(path, original)
+            return {"ok": False, "emailMismatch": True,
+                    "error": "Trình duyệt đã chọn tài khoản khác. Hãy mở phiên mới và chọn đúng email."}
         accounts_doc = _read_json(ACCOUNTS_FILE)
         prov_doc = accounts_doc.setdefault("providers", {}).setdefault(cfg["accounts_key"], {})
         accounts = prov_doc.setdefault("accounts", {})
@@ -418,11 +470,14 @@ def _finalize(job):
                 "status": "active",
             }
         # Apply optional GCP project_id for Antigravity Enterprise/Workspace accounts
-        if prov == "antigravity" and job.get("project_id"):
+        if prov == "antigravity" and "project_id" in job:
             target_path = os.path.join(AUTH_DIR, target)
             cred = _read_json(target_path)
             if cred:
-                cred["project_id"] = job["project_id"]
+                if job["project_id"]:
+                    cred["project_id"] = job["project_id"]
+                else:
+                    cred.pop("project_id", None)
                 _write_json_atomic(target_path, cred, mode=0o600)
         ordered = prov_doc.setdefault("drainOrder", {}).setdefault("orderedIds", [])
         if email not in ordered:
