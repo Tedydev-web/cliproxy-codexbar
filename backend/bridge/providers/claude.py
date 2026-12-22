@@ -42,15 +42,12 @@ def plan_label(tier):
     if "team" in t:
         return "Team"
     return "Max"
-from providers.claude_usage_extras import CACHE_FILE, UsageExtrasCache
+from providers.claude_usage_extras import CACHE_FILE, UsageExtrasCache, UsageRateLimited
 from providers.reset_credits import (
     CLAUDE_BETA_HEADER,
     consume_claude_reset_credit,
     read_claude_reset_credits,
 )
-
-_PROBE_BACKOFF = {}
-PROBE_BACKOFF_SEC = 300
 
 class ClaudePoolProvider:
     def __init__(self, extras_cache=None):
@@ -236,6 +233,7 @@ class ClaudePoolProvider:
         reader = self._oauth_reader_file(meta.get("email"), token_file)
         r = self._setup_token_primary(email, token_file, nickname, reader, passive)
         extras = self._extras.get(reader)
+        retry_at = extras.get("reset_credits_retry_at")
         if "reset_credits" in r:
             extras = {k: v for k, v in extras.items() if not k.startswith("reset_credits")}
         if r.get("reset_credits_error") in ("HTTP 401", "HTTP 403"):
@@ -243,6 +241,8 @@ class ClaudePoolProvider:
         elif r.get("reset_credits_error") and "reset_credits" in extras:
             extras["reset_credits_status"] = "stale"
         r.update(extras)
+        if retry_at:
+            r.update(reset_credits_status="stale", reset_credits_retry_at=retry_at)
         return r
 
     def _setup_token_primary(self, email, token_file, nickname, reader, passive):
@@ -296,9 +296,6 @@ class ClaudePoolProvider:
             if now - last_t < EXHAUSTED_CACHE_SEC:
                 return prev
 
-        if prev and now < _PROBE_BACKOFF.get(email, 0):
-            return dict(prev, quota_stale=True)
-
         auth_path = os.path.join(AUTH_DIR, token_file)
         if not os.path.exists(auth_path):
             return {
@@ -314,6 +311,8 @@ class ClaudePoolProvider:
             }
 
         try:
+            if self._extras.retry_at(token_file):
+                raise UsageRateLimited(None)
             with open(auth_path, "r", encoding="utf-8") as f:
                 d = json.load(f)
             token = d.get("access_token")
@@ -394,11 +393,12 @@ class ClaudePoolProvider:
                 res.update(reset_credits=reset_credits, reset_credits_checked_at=int(now), reset_credits_status="known")
             return res
         except Exception as e:
-            http_code = e.code if isinstance(e, urllib.error.HTTPError) else None
+            deferred = isinstance(e, UsageRateLimited)
+            http_code = 429 if deferred else e.code if isinstance(e, urllib.error.HTTPError) else None
             is_429 = http_code == 429
             auth_error = http_code in (401, 403)
-            if is_429:
-                _PROBE_BACKOFF[email] = now + PROBE_BACKOFF_SEC
+            if is_429 and not deferred:
+                self._extras.record_rate_limit(token_file, e.headers.get("Retry-After") if e.headers else None)
             return {
                 "quota_observed_at": prev.get("quota_observed_at", 0) if prev and not auth_error else 0,
                 "quota_stale": bool(prev) and not auth_error,
@@ -517,11 +517,14 @@ class ClaudePoolProvider:
         cooldown_map = summarize_auth_cooldowns(AUTH_DIR, getattr(self, "_last_creds_payload", None))
         for r in results:
             tf = token_files.get(r["email"], "")
-            if tf and "reset_credits" not in r and r.get("quota_error") not in ("HTTP 401", "HTTP 403"):
+            if tf and r.get("quota_error") not in ("HTTP 401", "HTTP 403"):
                 ex = self._extras.get(tf)
-                for key in ("reset_credits", "reset_credits_checked_at", "reset_credits_status"):
-                    if key in ex:
-                        r[key] = ex[key]
+                if "reset_credits" not in r:
+                    for key in ("reset_credits", "reset_credits_checked_at", "reset_credits_status"):
+                        if key in ex:
+                            r[key] = ex[key]
+                if ex.get("reset_credits_retry_at"):
+                    r.update(reset_credits_status="stale", reset_credits_retry_at=ex["reset_credits_retry_at"])
             if r.get("quota_stale") and "reset_credits" in r:
                 r["reset_credits_status"] = "stale"
             r["is_disabled"] = disabled_map.get(tf, False)

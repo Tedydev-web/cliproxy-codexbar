@@ -7,6 +7,7 @@ import glob
 import threading
 import urllib.request
 import urllib.error
+from email.utils import parsedate_to_datetime
 
 from core.config import AUTH_DIR, CLIPROXY_HOME, PROBE_USER_AGENT
 from core.utils import fmt_relative_reset_from_iso
@@ -19,6 +20,21 @@ SAMPLES_FILE = os.path.join(CLIPROXY_HOME, "cloud-credit-samples.jsonl")
 CACHE_FILE = os.path.join(CLIPROXY_HOME, "claude-usage-extras-cache.json")
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 USAGE_EXTRAS_URL = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&at_wall=1"
+
+
+class UsageRateLimited(Exception):
+    def __init__(self, retry_after):
+        self.retry_after = retry_after
+
+
+def retry_deadline(value, now, fallback):
+    try:
+        return now + max(1, int(value))
+    except (ValueError, TypeError):
+        try:
+            return max(now + 1, parsedate_to_datetime(value).timestamp())
+        except (ValueError, TypeError, OverflowError):
+            return now + fallback
 
 
 def num(value):
@@ -129,6 +145,8 @@ def fetch_usage(token_file):
         retry_after = e.headers.get("Retry-After") if e.headers else None
         suffix = f" (Retry-After: {retry_after})" if retry_after else ""
         print(f"oauth usage extras failed for {token_file}: {e}{suffix}", file=sys.stderr)
+        if e.code == 429:
+            raise UsageRateLimited(retry_after) from e
         return None
     except (OSError, ValueError, urllib.error.URLError) as e:
         print(f"oauth usage extras failed for {token_file}: {e}", file=sys.stderr)
@@ -172,6 +190,7 @@ class UsageExtrasCache:
         self._sampler = sampler
         self._cache_file = cache_file
         self._data = {}
+        self._retry_at = {}
         self._failed_fetches = set()
         self._lock = threading.Lock()
         self._started = False
@@ -185,6 +204,9 @@ class UsageExtrasCache:
             if isinstance(raw, dict):
                 now = time.time()
                 for k, v in raw.items():
+                    if k == "__retry_at__" and isinstance(v, dict):
+                        self._retry_at = {name: ts for name, ts in v.items() if isinstance(ts, (int, float)) and ts > now}
+                        continue
                     if isinstance(v, dict) and isinstance(v.get("extras"), dict) and now - float(v.get("at") or 0) <= MAX_AGE_SEC:
                         self._data[k] = {"at": float(v["at"]), "extras": v["extras"]}
         except (OSError, ValueError, TypeError):
@@ -195,13 +217,13 @@ class UsageExtrasCache:
             return
         try:
             with self._lock:
-                snapshot = dict(self._data)
-            os.makedirs(os.path.dirname(self._cache_file), exist_ok=True)
-            tmp = f"{self._cache_file}.tmp.{os.getpid()}"
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(snapshot, f, ensure_ascii=False)
-            os.replace(tmp, self._cache_file)
+                snapshot = {**self._data, "__retry_at__": self._retry_at}
+                os.makedirs(os.path.dirname(self._cache_file), exist_ok=True)
+                tmp = f"{self._cache_file}.tmp.{os.getpid()}"
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(snapshot, f, ensure_ascii=False)
+                os.replace(tmp, self._cache_file)
         except OSError:
             pass
 
@@ -226,7 +248,7 @@ class UsageExtrasCache:
             with self._lock:
                 entry = self._data.get(name)
                 recently_fresh = bool(entry) and (time.time() - entry["at"] < self._interval)
-            if recently_fresh:
+            if recently_fresh or self.retry_at(name):
                 continue
             if fetched > 0:
                 time.sleep(STAGGER_SEC)
@@ -237,6 +259,8 @@ class UsageExtrasCache:
                 if name not in files:
                     del self._data[name]
             self._failed_fetches.intersection_update(files)
+            now = time.time()
+            self._retry_at = {name: ts for name, ts in self._retry_at.items() if ts > now}
         self._save_disk_cache()
 
     def ingest(self, token_file, data):
@@ -249,8 +273,26 @@ class UsageExtrasCache:
         self._sampler(token_file, data)
         self._save_disk_cache()
 
+    def record_rate_limit(self, token_file, retry_after):
+        deadline = retry_deadline(retry_after, time.time(), self._interval)
+        with self._lock:
+            self._retry_at[token_file] = max(deadline, self._retry_at.get(token_file, 0))
+            self._failed_fetches.add(token_file)
+        self._save_disk_cache()
+
+    def retry_at(self, token_file):
+        with self._lock:
+            deadline = self._retry_at.get(token_file, 0)
+        return deadline if deadline > time.time() else 0
+
     def refresh(self, token_file):
-        data = self._fetcher(token_file)
+        if self.retry_at(token_file):
+            return
+        try:
+            data = self._fetcher(token_file)
+        except UsageRateLimited as error:
+            self.record_rate_limit(token_file, error.retry_after)
+            return
         if not isinstance(data, dict):
             with self._lock:
                 self._failed_fetches.add(token_file)
@@ -263,17 +305,20 @@ class UsageExtrasCache:
         with self._lock:
             entry = self._data.get(token_file)
             failed = token_file in self._failed_fetches
-        if not entry:
-            return {}
-        age = time.time() - entry["at"]
-        if age > MAX_AGE_SEC:
-            return {}
-        out = dict(entry["extras"])
+        now = time.time()
+        retry_at = self.retry_at(token_file)
+        age = now - entry["at"] if entry else MAX_AGE_SEC + 1
+        out = dict(entry["extras"]) if entry and age <= MAX_AGE_SEC else {}
+        if retry_at:
+            out.update(reset_credits_status="stale", reset_credits_retry_at=int(retry_at))
+        if not entry or age > MAX_AGE_SEC:
+            return out
         if age > 3 * self._interval:
             out["extras_stale"] = True
         if "reset_credits" in out:
             out["reset_credits_checked_at"] = int(entry["at"])
-            out["reset_credits_status"] = "stale" if failed or out.get("extras_stale") else "known"
+            if not retry_at:
+                out["reset_credits_status"] = "stale" if failed or out.get("extras_stale") else "known"
         return out
 
     def invalidate(self, token_file=None):

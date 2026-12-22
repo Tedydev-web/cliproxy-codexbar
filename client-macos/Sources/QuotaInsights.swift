@@ -64,6 +64,9 @@ struct AccountQuotaReading {
         let count = credits?["available_count"] as? Int
         if provider == .antigravity || row["is_disabled"] as? Bool == true || row["disabled"] as? Bool == true {
             resetCreditText = nil
+        } else if let retryAt = row["reset_credits_retry_at"] as? Int, retryAt > 0 {
+            let retry = Date(timeIntervalSince1970: Double(retryAt))
+            resetCreditText = "Reset: Anthropic giới hạn lượt đọc · thử lại lúc \(retry.formatted(date: .omitted, time: .shortened))"
         } else if row["reset_credits_status"] as? String == "stale", let count {
             resetCreditText = "Reset: \(count) lượt (dữ liệu cũ)"
         } else if count == 0 {
